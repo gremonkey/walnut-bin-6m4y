@@ -1,4 +1,4 @@
-# Figure Text & Bilingual Fixer (`figure-text-bilingual-fixer` v6.1.0)
+# Figure Text & Bilingual Fixer (`figure-text-bilingual-fixer` v7.0.0)
 
 面向 **G04 科研绘图·文字修正与中英双语排版**（`challenge-f2630d48`）的平台生图模型优先工程 Skill：以“干净原图直交平台生图编辑模型 + 原尺寸目视自检返修”为主路径，配以按需可选的局部零漂移羽化回贴与确定性 Pillow 排版救援，以及硬/软分级的契约安全交付。
 

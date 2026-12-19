@@ -1,17 +1,5 @@
 # 本地修订说明
 
-## 6.0.0
-
-- **真 Shapiro-Wilk 正态性诊断**：在 `_moments()` 中引入平移不变 Shapiro-Wilk（$W, p$）与 Jarque-Bera 双重正态性检查，并在 `statistical-assumptions-and-sensitivity.csv` 增设 `shapiro_min_p` 列。
-- **全检验家族效应量 95% CI 与双轨补全**：
-  - 两组非参补齐 rank-biserial $r$ 分组自助法 95% CI、Hodges-Lehmann 移位与 80% 检验力 MDE 精度诊断；
-  - 多组比较补齐精确 Decimal 枢轴中心化、**Dunn 混合秩事后检验**（含 Holm/BH 校正）、Welch/MWU BH 校正以及 $\eta^2$/$\varepsilon^2$ 自助法 95% CI；
-  - 配对设计同步输出**精确条件 Wilcoxon 符号秩检验**（含 Hodges-Lehmann 伪中位数）与配对符号 Clopper-Pearson 区间；
-  - 2×2 列联表同步输出 **Woolf/Haldane OR 95% CI**、**Katz/Haldane RR 95% CI**、Newcombe-Wilson RD 95% CI 与偏倚校正 Cramér's $V$；
-  - 相关分析补齐 **Kendall $\tau_b$** 与 $n \le 200$ 留一敏感性审计；
-  - OLS 回归补齐 **Cook's $D$ 强影响点诊断与非阻断剔除敏感性重拟合**、AIC/BIC、$R^2$ 95% CI 及古典/HC3 显著性翻转检测。
-- **低基数整数分组识别与零漂移出版级报告**：`init` 自动识别 `class`/`cultivar` 等低基数整数分组候选列避免误作连续回归结局；`statistical-report.md` 全面升级为零漂移执行总表、分组描述统计与正态性表、事后多重比较表、OLS 系数/HC3/VIF 表与列联表，消除原始 Python 字典/17 位浮点输出。
-
 ## 5.0.0
 
 - 在 2×2 列联与二分类比较（`categorical_chi2` / `binary_comparison` / `proportion_test`）上新增 Newcombe-Wilson 风险差 95% CI、OR 与双侧 Fisher 精确检验，保证组别反转反对称性。

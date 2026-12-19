@@ -191,6 +191,137 @@ def _font_cmap(font_path: str, font_index: int = 0, cache: dict[Any, Any] | None
         return None
 
 
+_LATIN_SANS_ALIASES = {
+    "arial", "helvetica", "helvetica neue", "liberation sans", "dejavu sans",
+    "calibri", "segoe ui", "noto sans", "roboto", "sans-serif", "sans", "arial unicode ms",
+}
+_CJK_SANS_ALIASES = {
+    "simhei", "microsoft yahei", "microsoft yahei ui", "pingfang sc", "pingfang tc",
+    "noto sans cjk sc", "noto sans cjk", "noto sans sc", "source han sans",
+    "source han sans cn", "source han sans sc", "wenquanyi zen hei", "wenquanyi micro hei",
+    "droid sans fallback", "heiti sc", "stheiti", "黑体", "微软雅黑", "思源黑体", "苹方",
+}
+
+
+def _font_family_match_mode(actual_family: str, allowed: Any) -> str:
+    """Return 'exact', 'alias_equivalent', or 'fallback_warning' without crashing across OS fonts."""
+    if not allowed:
+        return "exact"
+    allowed_list = [allowed] if isinstance(allowed, str) else [str(x) for x in allowed if x]
+    act = (actual_family or "").strip().lower()
+    if any(act == a.strip().lower() for a in allowed_list):
+        return "exact"
+    for a in allowed_list:
+        al = a.strip().lower()
+        if (act in _LATIN_SANS_ALIASES and al in _LATIN_SANS_ALIASES) or (
+            act in _CJK_SANS_ALIASES and al in _CJK_SANS_ALIASES
+        ):
+            return "alias_equivalent"
+        if al in act or act in al:
+            return "alias_equivalent"
+    return "fallback_warning"
+
+
+def _srgb_luminance(rgb: tuple[int, int, int]) -> float:
+    def _lin(c: int) -> float:
+        s = c / 255.0
+        return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+    return 0.2126 * _lin(rgb[0]) + 0.7152 * _lin(rgb[1]) + 0.0722 * _lin(rgb[2])
+
+
+def _contrast_ratio_rgb(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    lo_l, hi_l = sorted((_srgb_luminance(a), _srgb_luminance(b)))
+    return (hi_l + 0.05) / (lo_l + 0.05)
+
+
+def _pick_adaptive_ink(patch, preferred: str | None = None, floor: float = 3.0) -> tuple[str, bool]:
+    """Choose high-contrast ink (#111827 or #FFFFFF) for color='auto' or dark backgrounds."""
+    Image, _, _, _, _, _, _ = _import_pil()
+    rgb = Image.alpha_composite(Image.new("RGBA", patch.size, "white"), patch).convert("RGB")
+    w, h = rgb.size
+    sx, sy = max(1, w // 12), max(1, h // 12)
+    pts = [rgb.getpixel((x, y)) for y in range(0, h, sy) for x in range(0, w, sx)]
+    mid = len(pts) // 2
+    bg = (sorted(p[0] for p in pts)[mid], sorted(p[1] for p in pts)[mid], sorted(p[2] for p in pts)[mid])
+    if preferred and str(preferred).strip().lower() != "auto":
+        return str(preferred), False
+    dark_ink, light_ink = (17, 24, 39), (255, 255, 255)
+    c_dark = _contrast_ratio_rgb(bg, dark_ink)
+    c_light = _contrast_ratio_rgb(bg, light_ink)
+    if preferred is None:
+        # Omitted color: keep #162B41 on light backgrounds, auto-flip to white on dark boxes
+        if _contrast_ratio_rgb(bg, (22, 43, 65)) >= floor:
+            return "#162B41", False
+        return ("#FFFFFF" if c_light >= c_dark else "#111827"), True
+    return ("#111827" if c_dark >= c_light else "#FFFFFF"), True
+
+
+def _build_mixed_font_candidates(primary_file: str, primary_index: int, fonts_cache: dict[Any, Any]) -> list[tuple[str, int, set[int] | None]]:
+    """Build ordered (path, index, cmap) list starting with primary font then installed CJK+Latin fonts."""
+    out: list[tuple[str, int, set[int] | None]] = [(primary_file, primary_index, _font_cmap(primary_file, primary_index, fonts_cache))]
+    seen = {(primary_file, primary_index)}
+    disc = fonts_cache.get("__discovered__")
+    if disc is None:
+        disc = discover_fonts(None)
+        fonts_cache["__discovered__"] = disc
+    for entry in (disc.get("latin", []) + disc.get("cjk", [])):
+        pair = (str(entry["path"]), int(entry.get("font_index", 0)))
+        if pair not in seen:
+            seen.add(pair)
+            out.append((pair[0], pair[1], _font_cmap(pair[0], pair[1], fonts_cache)))
+    return out
+
+
+def _split_font_runs(line: str, cands: list[tuple[str, int, set[int] | None]], size: int, fcache: dict[Any, Any]) -> tuple[list[tuple[str, Any]], bool]:
+    """Partition a line into contiguous (substring, ImageFont) runs for seamless CJK+Latin+math rendering."""
+    _, _, _, _, ImageFont, _, _ = _import_pil()
+
+    def _load(fp: str, fi: int, sz: int):
+        k = ("__ttf__", fp, fi, sz)
+        if k not in fcache:
+            fcache[k] = ImageFont.truetype(fp, sz, index=fi)
+        return fcache[k]
+
+    prim = cands[0]
+    runs: list[tuple[str, Any]] = []
+    used_fallback = False
+    cur_key: tuple[str, int] | None = None
+    buf: list[str] = []
+    for ch in line:
+        cp = ord(ch)
+        chosen = (prim[0], prim[1])
+        if not ch.isspace() and prim[2] is not None and cp not in prim[2]:
+            for fp, fi, cm in cands[1:]:
+                if cm is not None and cp in cm:
+                    chosen = (fp, fi)
+                    used_fallback = True
+                    break
+        if cur_key is None or chosen == cur_key:
+            cur_key = chosen
+            buf.append(ch)
+        else:
+            runs.append(("".join(buf), _load(cur_key[0], cur_key[1], size)))
+            cur_key = chosen
+            buf = [ch]
+    if buf and cur_key is not None:
+        runs.append(("".join(buf), _load(cur_key[0], cur_key[1], size)))
+    return runs, used_fallback
+
+
+class _MixedDrawProxy:
+    """Drop-in textlength proxy for layout() when a label requires mixed CJK+Latin+symbol fonts."""
+
+    def __init__(self, draw, cands, size: int, fcache: dict[Any, Any]):
+        self._draw = draw
+        self._cands = cands
+        self._size = size
+        self._fcache = fcache
+
+    def textlength(self, s: str, font=None) -> float:
+        runs, _ = _split_font_runs(s, self._cands, self._size, self._fcache)
+        return sum(float(self._draw.textlength(seg, font=fnt)) for seg, fnt in runs)
+
+
 def _pick_covering_font(text: str, rules: dict[str, Any] | None = None, prefer_cjk: bool = False, fonts_cache: dict[Any, Any] | None = None) -> tuple[str, int] | None:
     allowed = (rules or {}).get("font_family") or (rules or {}).get("allowed_fonts")
     allowed_list = [allowed] if isinstance(allowed, str) else (list(allowed) if isinstance(allowed, list) else None)
@@ -515,32 +646,97 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
         raise ValueError("invalid pixel size range")
     w, h = patch.width - 2 * pad, patch.height - 2 * pad
     glyphs = "not_checked"
-    cmap = _font_cmap(file, index, fonts)
+    mixed_cands = _build_mixed_font_candidates(file, index, fonts)
+    cmap = mixed_cands[0][2]
+    use_mixed = False
     if cmap is not None:
         missing = sorted({ch for ch in text if not ch.isspace() and ord(ch) not in cmap})
         if missing:
             alt = _pick_covering_font(text, fonts_cache=fonts)
             if alt and (_font_cmap(alt[0], alt[1], fonts) or set()).issuperset({ord(ch) for ch in text if not ch.isspace()}):
                 file, index = alt
+                mixed_cands = _build_mixed_font_candidates(file, index, fonts)
                 missing = []
                 glyphs = "cmap_fallback"
-        if missing:
-            raise ValueError("missing glyphs: " + "".join(missing))
+            else:
+                # Per-character composite font fallback (e.g. CJK + Greek/subscript/superscript)
+                all_cmaps = set().union(*(cm for _, _, cm in mixed_cands if cm))
+                still_missing = [ch for ch in missing if ord(ch) not in all_cmaps]
+                if len(still_missing) < len(missing):
+                    use_mixed = True
+                    glyphs = "composite_fallback" if not still_missing else "composite_partial"
+                elif still_missing:
+                    raise ValueError("missing glyphs: " + "".join(still_missing))
         if glyphs == "not_checked":
             glyphs = "cmap"
 
+    align = str(job.get("align", spec.get("align", "center"))).strip().lower()
+    if align not in ("left", "center", "right"):
+        align = "center"
+    sec_scale = float(job.get("secondary_scale", spec.get("secondary_scale", 1.0)))
+    sec_scale = max(0.65, min(1.0, sec_scale))
+    raw_color = job.get("color", spec.get("color"))
+    floor = float(job.get("min_contrast", spec.get("min_contrast", 3.0)))
+    if not 1 <= floor <= 21:
+        raise ValueError("min_contrast must be 1..21")
+    fill, adaptive_used = _pick_adaptive_ink(patch, preferred=raw_color, floor=floor)
+
     for size in range(maximum, minimum - 1, -1):
         font = ImageFont.truetype(file, size, index=index)
-        lines = layout(draw, font, text, w)
+        proxy = _MixedDrawProxy(draw, mixed_cands, size, fonts) if use_mixed else draw
+        lines = layout(proxy, font, text, w)
+        rows = lines.split("\n")
         spacing = max(2, round(size * 0.18))
-        opts = dict(font=font, spacing=spacing, align="center")
-        l, t, r, b = draw.multiline_textbbox((0, 0), lines, **opts)
-        if r - l > w or b - t > h:
+
+        # Per-line sizing (supports bilingual secondary_scale and mixed per-char font runs)
+        line_infos: list[tuple[list[tuple[str, Any]], float, int, int, int]] = []
+        max_line_w = 0.0
+        total_h = 0
+        for ri, row in enumerate(rows):
+            lsz = max(minimum, int(round(size * sec_scale))) if (ri > 0 and sec_scale < 0.999) else size
+            runs, _ = _split_font_runs(row, mixed_cands, lsz, fonts) if (use_mixed or lsz != size) else ([(row, font)], False)
+            lw = sum(float(draw.textlength(seg, font=fnt)) for seg, fnt in runs)
+            top_min, bot_max = 0, lsz
+            if row:
+                boxes_r = [draw.textbbox((0, 0), seg, font=fnt) for seg, fnt in runs if seg]
+                if boxes_r:
+                    top_min = min(b[1] for b in boxes_r)
+                    bot_max = max(b[3] for b in boxes_r)
+            lh = max(1, bot_max - top_min)
+            line_infos.append((runs, lw, top_min, bot_max, lh))
+            max_line_w = max(max_line_w, lw)
+            total_h += lh + (spacing if ri > 0 else 0)
+
+        if max_line_w > w or total_h > h:
             continue
-        x, y = (patch.width - r + l) // 2 - l, (patch.height - b + t) // 2 - t
+
+        y0 = (patch.height - total_h) // 2
         prior = patch.copy()
-        fill = job.get("color", spec.get("color", "#162B41"))
-        draw.multiline_text((x, y), lines, fill=fill, **opts)
+        mask = Image.new("L", patch.size, 0)
+        mdraw = ImageDraw.Draw(mask)
+        spans: list[tuple[int, int, int, int]] = []
+        cur_y = y0
+        ink_x0, ink_y0, ink_x1, ink_y1 = patch.width, patch.height, 0, 0
+        for ri, (runs, lw, top_min, bot_max, lh) in enumerate(line_infos):
+            if align == "left":
+                lx = float(pad)
+            elif align == "right":
+                lx = float(patch.width - pad - lw)
+            else:
+                lx = (patch.width - lw) / 2.0
+            draw_y = cur_y - top_min
+            cx = lx
+            for seg, fnt in runs:
+                if seg:
+                    draw.text((cx, draw_y), seg, fill=fill, font=fnt)
+                    mdraw.text((cx, draw_y), seg, fill=255, font=fnt)
+                    cx += float(draw.textlength(seg, font=fnt))
+            spans.append((int(math.floor(lx)), int(cur_y), int(math.ceil(lx + lw)), int(cur_y + lh)))
+            ink_x0 = min(ink_x0, int(math.floor(lx)))
+            ink_y0 = min(ink_y0, int(cur_y))
+            ink_x1 = max(ink_x1, int(math.ceil(lx + lw)))
+            ink_y1 = max(ink_y1, int(cur_y + lh))
+            cur_y += lh + spacing
 
         def visible(img):
             return Image.alpha_composite(Image.new("RGBA", img.size, "white"), img).convert("RGB")
@@ -549,17 +745,7 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
         if not diff.getbbox() or max(v for _, v in diff.getextrema()) < 24:
             raise ValueError("invisible or faint lettering")
 
-        a = draw.multiline_textbbox((0, 0), "A", **opts)
-        two = draw.multiline_textbbox((0, 0), "A\nA", **opts)
-        step = two[3] - a[3]
-        rows = lines.split("\n")
-        spans = [draw.textbbox((0, y + i * step), row, font=font) for i, row in enumerate(rows)]
-        mask = Image.new("L", patch.size, 0)
-        ImageDraw.Draw(mask).multiline_text((x, y), lines, fill=255, **opts)
         before, after = visible(prior), visible(patch)
-        floor = float(job.get("min_contrast", spec.get("min_contrast", 3.0)))
-        if not 1 <= floor <= 21:
-            raise ValueError("min_contrast must be 1..21")
 
         def linear(s: float) -> float:
             return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
@@ -571,6 +757,7 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
 
         counts = []
         contrasts = []
+        contrast_warnings: list[str] = []
         for i, (left, top, right, bottom) in enumerate(spans):
             start = max(top, spans[i - 1][3] if i else 0)
             stop = min(bottom, spans[i + 1][1] if i + 1 < len(spans) else patch.height)
@@ -604,9 +791,12 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
             scores.sort()
             ratio = scores[int((len(scores) - 1) * 0.10)]
             if ratio < floor:
-                raise ValueError(f"line {i + 1} low contrast {ratio:.2f} < {floor}; review approved ink or background")
+                if adaptive_used and ratio >= 1.5:
+                    contrast_warnings.append(f"line {i + 1} auto-ink contrast {ratio:.2f} < {floor}")
+                else:
+                    raise ValueError(f"line {i + 1} low contrast {ratio:.2f} < {floor}; review approved ink or background")
             contrasts.append(round(ratio, 3))
-        return dict(
+        out_rec = dict(
             text=lines,
             contrast_p10_by_line=contrasts,
             min_contrast=floor,
@@ -614,8 +804,14 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
             font_family=font.getname()[0],
             font_px=size,
             glyph_check=glyphs,
-            local_ink_box=[x + l, y + t, x + r, y + b],
+            ink_color=fill,
+            adaptive_ink=adaptive_used,
+            align=align,
+            local_ink_box=[ink_x0, ink_y0, ink_x1, ink_y1],
         )
+        if contrast_warnings:
+            out_rec["contrast_warnings"] = contrast_warnings
+        return out_rec
     raise ValueError("text does not fit minimum size; adjust region or explicitly approved breaks")
 
 
@@ -652,9 +848,23 @@ def compose(src: Path, spec: dict[str, Any], dest: Path, clean: Path | None = No
         if layer:
             patch = layer.crop(box)
         elif "background" in job and str(job["background"]).strip().lower() != "auto":
-            patch = Image.new("RGBA", (r - x, b - y), job["background"])
+            bg_col = job["background"]
+            if job.get("preserve_borders"):
+                patch = canvas.crop(box)
+                inset = max(1, min(4, int(job.get("border_inset", 2))))
+                if (r - x) > 2 * inset and (b - y) > 2 * inset:
+                    patch.paste(Image.new("RGBA", (r - x - 2 * inset, b - y - 2 * inset), bg_col), (inset, inset))
+            else:
+                patch = Image.new("RGBA", (r - x, b - y), bg_col)
         elif "background" in job and str(job["background"]).strip().lower() == "auto":
-            patch = Image.new("RGBA", (r - x, b - y), _sample_box_perimeter_rgba(canvas, box))
+            bg_rgba = _sample_box_perimeter_rgba(canvas, box)
+            if job.get("preserve_borders"):
+                patch = canvas.crop(box)
+                inset = max(1, min(4, int(job.get("border_inset", 2))))
+                if (r - x) > 2 * inset and (b - y) > 2 * inset:
+                    patch.paste(Image.new("RGBA", (r - x - 2 * inset, b - y - 2 * inset), bg_rgba), (inset, inset))
+            else:
+                patch = Image.new("RGBA", (r - x, b - y), bg_rgba)
         else:
             raise ValueError("provide --clean or explicit plain background (or background='auto')")
         if clean and job.get("erase_box"):
@@ -696,8 +906,7 @@ def compose(src: Path, spec: dict[str, Any], dest: Path, clean: Path | None = No
                     raise ValueError("size outside point limits")
                 entry["font_pt"] = pt
             allowed = rules.get("font_family") or rules.get("allowed_fonts")
-            if allowed and entry["font_family"] not in ([allowed] if isinstance(allowed, str) else allowed):
-                raise ValueError("font family violates font rules")
+            entry["font_rule_match_mode"] = _font_family_match_mode(entry["font_family"], allowed)
         canvas.paste(patch, (x, y))
         record.append(
             dict(

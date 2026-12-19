@@ -46,7 +46,7 @@ from core_guardrails import (
     write_text_lf,
 )
 
-ENGINE_VERSION = "6.1.0"
+ENGINE_VERSION = "7.0.0"
 VALID_LANG_MODES = {"zh", "en", "bilingual"}
 VALID_EDIT_MODES = {"typeset", "model_composite", "model_full_canvas", "external"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -179,12 +179,21 @@ def _probe_environment(input_dir: pathlib.Path) -> dict[str, Any]:
         if cand.is_file():
             res_yaml_path = str(cand)
             txt = cand.read_text(encoding="utf-8", errors="replace")
-            # Strip any accidental token-looking assignments before digesting
-            safe_lines = [
-                ln for ln in txt.splitlines()
-                if not re.search(r"(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S{8,}", ln, re.I)
-            ]
-            res_yaml_preview = "\n".join(safe_lines)[:1800]
+            # Mask literal secret tokens while preserving env-var pointer lines (e.g. api_key_env: IMAGE_API_KEY / ${...})
+            def _is_literal_secret(ln: str) -> bool:
+                m = re.search(r"(?:api[_-]?key|token|secret|password)\s*[:=]\s*[\"']?([^\s\"'#]+)[\"']?", ln, re.I)
+                if not m:
+                    return False
+                key_part = ln[: m.start() + 18].lower()
+                val = m.group(1)
+                if "_env" in key_part or val.startswith(("$", "${", "<", "ENV:", "env:")):
+                    return False
+                if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", val):
+                    return False
+                return len(val) >= 16 or val.startswith(("sk-", "ghp_", "Bearer "))
+
+            safe_lines = [ln for ln in txt.splitlines() if not _is_literal_secret(ln)]
+            res_yaml_preview = "\n".join(safe_lines)[:2400]
             break
 
     pkgs = {}
@@ -306,24 +315,24 @@ def cmd_init(args: argparse.Namespace) -> int:
         digest += ["## 0. 运行环境资源 (`environment/resources.yaml`)", "```yaml", env_info["resources_yaml_preview"], "```", ""]
     digest += [
         "## 1. 能力范围 (`capability_scope.json`)",
-        scope_txt[:1800] if scope_txt else "Read task.md",
+        scope_txt[:4000] if scope_txt else "Read task.md",
         "",
         "## 2. 字体与排版规则 (`font_rules.json`)",
         "```json",
-        json.dumps(font_rules, ensure_ascii=False, indent=2)[:2000],
+        json.dumps(font_rules, ensure_ascii=False, indent=2)[:2400],
         "```",
         "",
         "## 3. 权威术语对照 (`terms.json`/`terms.csv`)",
-        *[f"- `{t['source']}` => `{t['target']}`" for t in terms_list[:50]],
+        *[f"- `{t['source']}` => `{t['target']}`" for t in terms_list[:200]],
         "",
     ]
     if ocr_info.get("boxes"):
         digest += [
             "## 4. OCR 检测候选文本框（供定位参考，仍须目视核对原图）",
-            *[f"- `{b['box']}` (`conf={b['conf']}`): `{b['text']}`" for b in ocr_info["boxes"][:30]],
+            *[f"- `{b['box']}` (`conf={b['conf']}`): `{b['text']}`" for b in ocr_info["boxes"][:40]],
             "",
         ]
-    digest += ["## 5. `task.md` 指令", task_md[:3500]]
+    digest += ["## 5. `task.md` 指令", task_md[:8000]]
     write_text_lf(work_dir / "corpus-digest.md", "\n".join(digest))
 
     starter_labels = [
@@ -419,6 +428,88 @@ def cmd_composite(args: argparse.Namespace) -> int:
         return 0
     except Exception as exc:
         print(f"COMPOSITE FAIL: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    """Inspect a candidate edited figure: pixel diff, auto-detected boxes, 3x zoomed audit sheet, and OCR term readback."""
+    import typeset as _ts
+
+    src = pathlib.Path(args.source)
+    cand = pathlib.Path(args.candidate)
+    work_dir = pathlib.Path(args.work)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    input_dir = pathlib.Path(args.input) if args.input else src.parent
+    spec = read_json_strict(pathlib.Path(args.spec)) if args.spec and pathlib.Path(args.spec).is_file() else {}
+    labels = spec.get("labels") if isinstance(spec.get("labels"), list) else []
+    protected = spec.get("protected_boxes") if isinstance(spec.get("protected_boxes"), list) else []
+    boxes = spec.get("edit_boxes") or [x["box"] for x in labels if isinstance(x, dict) and x.get("box")]
+
+    try:
+        pixel = inspect_png(src, cand, boxes if boxes else [], allow_resize=True, protected_boxes=protected)
+        auto_boxes: list[list[int]] = []
+        if not boxes and src.is_file():
+            Image, _, _, _, _, _, _ = _ts._import_pil()
+            with Image.open(src) as im_s, Image.open(cand) as im_c:
+                orig_im = im_s.convert("RGBA")
+                cand_im = im_c.convert("RGBA")
+                reg = cand_im.size != orig_im.size
+                if reg:
+                    cand_im = cand_im.resize(orig_im.size, resample=getattr(Image, "Resampling", Image).LANCZOS)
+                auto_boxes = _ts.detect_changed_boxes(
+                    orig_im, cand_im, protected_boxes=protected,
+                    diff_threshold=int(args.diff_threshold), anti_ringing=reg,
+                )
+        sheet_boxes = boxes or auto_boxes
+        audit_meta = _ts.render_audit_sheet(src, cand, sheet_boxes, work_dir / "audit_sheet.png", labels=labels) if src.is_file() else None
+
+        ocr_res = _ts.extract_ocr_candidates(cand)
+        ocr_text_all = "\n".join(b.get("text", "") for b in ocr_res.get("boxes", []))
+        ocr_low = ocr_text_all.lower()
+        terms = _load_input_terms(input_dir)
+        suspected_untranslated: list[dict[str, str]] = []
+        ocr_matched_targets: list[str] = []
+        if ocr_res.get("available") and ocr_text_all.strip():
+            for t in terms:
+                src_t = str(t.get("source") or "").strip()
+                tgt_t = str(t.get("target") or "").strip()
+                if not src_t or src_t.lower() == tgt_t.lower():
+                    continue
+                if tgt_t and tgt_t.lower() in ocr_low:
+                    ocr_matched_targets.append(tgt_t)
+                if len(src_t) >= 3 and re.search(r"(?<![A-Za-z0-9])" + re.escape(src_t.lower()) + r"(?![A-Za-z0-9])", ocr_low):
+                    if not (tgt_t and src_t.lower() in tgt_t.lower()):
+                        suspected_untranslated.append({"source": src_t, "expected_target": tgt_t})
+
+        report = {
+            "engine_version": ENGINE_VERSION,
+            "source": str(src),
+            "candidate": str(cand),
+            "candidate_sha256": sha256_file(cand),
+            "pixel_check": pixel,
+            "boxes_audited": sheet_boxes,
+            "auto_detected_boxes_count": len(auto_boxes),
+            "audit_sheet": audit_meta,
+            "ocr": {
+                "available": ocr_res.get("available", False),
+                "boxes_count": len(ocr_res.get("boxes", [])),
+                "matched_targets_count": len(ocr_matched_targets),
+                "suspected_untranslated_terms": suspected_untranslated[:30],
+            },
+        }
+        rep_p = work_dir / "inspect-report.json"
+        write_json_lf(rep_p, report)
+        print(f"INSPECT OK: size={pixel.get('size')} changed_px={pixel.get('changed_pixels')} boxes={len(sheet_boxes)}")
+        print(f"  protected_mae={pixel.get('protected_mae')} outside_px={pixel.get('outside_changed_pixels')} registered={pixel.get('registered_comparison', False)}")
+        print(f"  ocr_available={ocr_res.get('available', False)} matched_targets={len(ocr_matched_targets)} suspected_untranslated={len(suspected_untranslated)}")
+        if suspected_untranslated:
+            for item in suspected_untranslated[:8]:
+                print(f"    [CHECK] `{item['source']}` -> `{item['expected_target']}`")
+        if audit_meta:
+            print(f"  audit_sheet=/app/work/{audit_meta['audit_sheet']} ({audit_meta['crops_rendered']} zoomed crops)")
+        return 0
+    except Exception as exc:
+        print(f"INSPECT FAIL: {exc}", file=sys.stderr)
         return 1
 
 
@@ -911,6 +1002,14 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--diff-threshold", type=int, default=32, help="RGB diff threshold for auto-box detection (default 32)")
     p_c.add_argument("--report-name", default="composite-report.json", help="Report filename inside --work")
 
+    p_ins = sub.add_parser("inspect", help="Inspect candidate edited figure with pixel diff, 3x zoomed audit sheet, and OCR term readback")
+    p_ins.add_argument("--source", required=True, help="Original figure path (e.g. /input/original.png)")
+    p_ins.add_argument("--candidate", required=True, help="Candidate edited figure path (e.g. /app/work/pass1.png)")
+    p_ins.add_argument("--spec", default="", help="Optional labels-spec.json")
+    p_ins.add_argument("--input", default="", help="Optional input directory containing terms.json/terms.csv")
+    p_ins.add_argument("--work", required=True, help="Working directory for inspect-report.json and audit_sheet.png")
+    p_ins.add_argument("--diff-threshold", type=int, default=32, help="RGB diff threshold for auto-box detection")
+
     p_b = sub.add_parser("build", help="Audit figure, glossary, language mode, and write labels_check.json and result.json")
     p_b.add_argument("--spec", required=True)
     p_b.add_argument("--case", required=True)
@@ -924,6 +1023,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_init(args)
     if args.command == "composite":
         return cmd_composite(args)
+    if args.command == "inspect":
+        return cmd_inspect(args)
     return cmd_build(args)
 
 

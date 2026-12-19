@@ -1,4 +1,4 @@
-# Reviewer Guide — 5 分钟离线复核手册（`figure-text-bilingual-fixer` v6.1.0）
+# Reviewer Guide — 5 分钟离线复核手册（`figure-text-bilingual-fixer` v7.0.0）
 
 本手册用于评审在无外网、无在线生图模型的干净环境中，快速验证本 Skill 的核心能力、反作弊门禁与零假 `partial` 交付质量。
 

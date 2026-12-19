@@ -1,53 +1,59 @@
-# G04 科研图文字修正与中英双语排版 — 领域规则、提示词模板与字段字典（v6.1）
+# G04 科研图文字修正与中英双语排版 — 领域规则、提示词模板与字段字典（v7.0）
 
-## 1. 主路径：平台生图/编辑模型精确提示词模板
-调用 `environment/resources.yaml` 声明的平台生图/编辑模型时，**务必直接输入干净的 `/input/original.png`（严禁输入带网格线的 `grid_overlay.png`）**，并按以下结构编写提示词：
+## 1. 场景分流决策表
+| 场景 | 典型案例 | 推荐主路径 | 关键防失分护栏 |
+|---|---|---|---|
+| **A. 局部定点修改（1–6 处）** | 错字修正（`MAPs→MMPs`）、三处文字/公式修正、长标题重排、删除冗余阈值 | **生图模型 + `composite --feather 3 --tone-match`**（零漂移回贴）或 **`typeset.py`**（纯色/浅色框外科精排） | 严禁整图覆盖破坏邻近曲线/引导线；将引导线与箭头加入 `protected_boxes`；纯色框设 `background: "auto"`、`color: "auto"`、`preserve_borders: true` |
+| **B. 整图流程图转译（多框词表）** | 算法流程图按 `terms.json` 全量转中文/中英双语 | **Pass 1 生图直译 → `inspect`（OCR 残留回读 + 3× 放大）→ 仅对缺陷框做孤立补修** | 绝不重跑整图覆盖已译对的节点；按 `inspect-report.json` 逐一排查 `suspected_untranslated_terms` |
+
+## 2. 平台生图/编辑模型精确提示词模板
+调用 `environment/resources.yaml` 声明的平台生图/编辑模型时，**务必直接输入干净的 `/input/original.png`（严禁输入带网格线的 `grid_overlay.png`）**：
 
 ```text
 Edit ONLY the specified text labels in this scientific figure. Keep ALL non-target graphics,
-curves, data points, icons, arrows, borders, layout, aspect ratio, colors, and unlisted text
-100% identical to the original image.
+curves, data points, icons, arrows, leader lines, borders, layout, aspect ratio, colors, and
+unlisted text 100% identical to the original image.
 
 Target language mode: <zh | en | bilingual>
-Typography constraints: <font_family / crisp anti-aliased rendering / balanced size / no overlap or clipping>
+Typography constraints: <font_family / crisp anti-aliased rendering / balanced size / high contrast / no overlap or clipping>
 
 Exact label mapping table (follow spelling, case, units, subscripts/superscripts, Greek symbols verbatim):
 1. [Region / Position]: "<original_text>" -> "<exact target text or 2-line bilingual text>"
-2. [Region / Position]: "<original_text>" -> REMOVE completely and restore the clean local background
+2. [Region / Position]: "<original_text>" -> REMOVE completely and restore clean local background without touching leader lines
 
 Hard rules:
-- Do NOT abbreviate, paraphrase, or drop qualifiers/units (e.g., preserve mW vs MW, mg vs Mg, minus sign, Greek letters, p < 0.001, 95% CI).
-- For full-flowchart translation or longer titles, neatly wrap or slightly adjust box spacing so all characters remain crisp, legible, and unobstructed without cutting off text.
+- Do NOT abbreviate, paraphrase, or drop qualifiers/units (preserve mW vs MW, mg vs Mg, minus sign, Greek letters, p < 0.001, 95% CI).
+- For full-flowchart translation or long titles, wrap neatly so every character stays inside its box with zero clipping or overlap.
 - Do NOT translate terms not listed above or alter arrows/legends/axis ticks.
 - Output at crisp high resolution matching the original aspect ratio.
 ```
 
-生图返回后，**直接原尺寸目视核对 `/app/output/figure.png`**；若存在错字、漏符号、截断、重叠或非目标图形偏移，定向返修 1–2 轮。仅在局部单词替换出现可见框外漂移时，才选用 `label_fix_guard.py composite` 做局部羽化回贴。
-
-## 2. 核验与排版核心规则
+## 3. 核验、排版与像素/OCR 护栏规则
 1. **词表方向与覆盖**：
    - `terms.json` / `terms.csv` 含显式 `source/target`（或 `original/replacement`、`before/after`）时严格按给定方向；
    - 仅含 `en/zh` 双列时，目标语言为 `en` 按 `zh → en` 核验，为 `zh` 按 `en → zh` 核验；
-   - 原图中确实不存在的参考词条列入 `labels-spec.json` 的 `not_in_figure_terms`，切勿静默伪造。
+   - 原图中确实不存在的参考词条列入 `not_in_figure_terms`，切勿静默伪造。
 2. **双语与删除特例**：
-   - `requested_language_mode == "bilingual"` 时，普通译文设两行 `display_text`（如 `"特征提取\nFeature Extraction"`）；
+   - `requested_language_mode == "bilingual"` 时，普通译文设两行 `display_text`（如 `"特征提取\nFeature Extraction"`），可选 `secondary_scale: 0.88` 拉开主次层级；
    - 双语同时纠错时保持 `original_text`，设 `approved_secondary` 与两行 `display_text`；
    - 中英共用科学符号/缩写（如 `MMPs`、`pH`、`DNA`）填写 `shared_label_reason` 即可单行保留；
    - 删除标签或冗余阈值设 `action: "delete"`、`expected_text: ""`、`display_text: ""`。
-3. **可选救援工具（`composite` 与 `typeset.py`）**：
-   - `composite` 对模型输出执行 LANCZOS 尺寸对齐、2px 边缘中位色温校准（`--tone-match`）与向内羽化回贴，数学保证 `outside_changed_pixels == 0`；
-   - `typeset.py` 面向纯色/已去字底图，支持 `"background": "auto"` 自动采样中位底色、科学计数法/复合单位/p-value/CI 原子不断行、FontTools cmap 核查与每行核心像素对比度 `contrast_p10 >= 3.0`。
-4. **硬错误 vs 软警告**：
-   - 仅真正阻断交付的缺陷（缺失/损坏/空白/未变化图、空 `labels[]`、非法语言模式、未目视核验 `verified_in_figure != true`、契约缺件）会标记 `status: "partial"`；
-   - 词表差异、保护区 MAE 提示、全画布尺寸变化等仅记录在 `warnings[]`，绝不误伤有效成品图（如需严格门禁可加 `--strict`）。
+3. **`typeset.py` v7.0 零崩溃精排特性**：
+   - **逐字混合字库回退**：自动组合容器 CJK 字体与 Latin/DejaVu 数学字体，混排 `基质金属蛋白酶 CO₂ ≥ 1.2×10⁻³ mol L⁻¹` 零缺字崩溃；
+   - **字体族跨系统等价**：`Arial`/`Helvetica`↔`Liberation Sans`/`DejaVu Sans`、`SimHei`/`Microsoft YaHei`↔`Noto Sans CJK SC`/`WenQuanYi Zen Hei` 记为 `alias_equivalent` 不误报；
+   - **自适应高对比度（`"color": "auto"`）**：自动测算框内背景亮度，浅底配 `#111827`、深底配 `#FFFFFF`；
+   - **边框/引导线保护（`"preserve_borders": true`）**：填充底色向内缩进 `border_inset`（默认 `2px`），完整保留框边与邻近引导线。
+4. **`inspect` 与硬/软分级交付**：
+   - `inspect` 输出 `/app/work/inspect-report.json` 与 3× 放大 `/app/work/audit_sheet.png`，并在容器含 Tesseract 时自动检测 `suspected_untranslated_terms`；
+   - `build` 仅对真正阻断缺陷（缺图、空白/未改、非法语言模式、未目视核验 `verified_in_figure != true`、契约缺件）标 `partial`，软告警记入 `warnings[]`（严格门禁加 `--strict`）。
 
-## 3. `labels-spec.json` 核心字段速查
+## 4. `labels-spec.json` 核心字段速查
 | 字段 | 适用模式 | 说明 |
 |---|---|---|
-| `edit_mode` | 通用 | `model_full_canvas`（默认，平台生图直改）/ `model_composite`（可选局部回贴）/ `typeset`（可选 Pillow 精排）/ `external` |
-| `requested_language_mode` | 通用 | `zh` / `en` / `bilingual`（`init` 在语境明确时自动预填） |
-| `protected_boxes` | 可选 | 需关注漂移的邻近图形像素框 `[[x1,y1,x2,y2], ...]` |
-| `not_in_figure_terms` | 可选 | `terms.json`/`terms.csv` 中确认未出现在原图的词条清单 |
-| `labels[].box` | 仅 `composite`/`typeset` | 目标修改像素框 `[左, 上, 右, 下]`（全画布直改无需填写） |
+| `edit_mode` | 通用 | `model_composite`（局部零漂移回贴）/ `model_full_canvas`（整图模型转译）/ `typeset`（外科精排）/ `external` |
+| `requested_language_mode` | 通用 | `zh` / `en` / `bilingual` |
+| `protected_boxes` | 推荐 | 邻近引导线、箭头、曲线像素框 `[[x1,y1,x2,y2], ...]` |
+| `labels[].color` / `align` / `secondary_scale` | `typeset` | `"auto"` 自适应对比度；`left`/`center`/`right`；双语次行缩放（如 `0.88`） |
+| `labels[].preserve_borders` / `border_inset` | `typeset` | `true` 时底色填充向内缩进 1–4px，保护细边框与引导线 |
 | `labels[].verified_in_figure` | 通用 | 必须在实际目视查看终图并核对逐字无误后设为 `true` |
 | `contract_fields` | 通用 | 案例 `output_contract` 要求的附加顶层字段 |
