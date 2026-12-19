@@ -1,0 +1,7 @@
+# Intake, line-wrapping, and structural contract audit require Python stdlib only.
+# Raster rendering (grid/render) and outside-box pixel audit:
+Pillow>=10
+# Optional per-glyph Unicode cmap fallback:
+fonttools>=4.40
+# Optional bundled DejaVu Sans fallback for scientific glyphs:
+matplotlib>=3.7
