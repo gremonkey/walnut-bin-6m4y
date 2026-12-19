@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native academic slides. Specialist module: adapter, v6.0.0."""
+"""Native academic slides. Specialist module: adapter, v6.1.0."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ import native_deck as native
 import evidence
 import adapter as specialist
 
-ENGINE_VERSION = "6.0.0"
+ENGINE_VERSION = "6.1.0"
 DEFAULT_PPTX_NAME = "academic-presentation.pptx"
 
 
@@ -413,8 +413,9 @@ def add_page(prs, sl_spec, idx, spec, input_dir, edge_probe=None):
     sl = prs.slides.add_slide(layout)
     band = (0, prs.slide_height)
     if spec.get("template_rel") and hasattr(specialist, "fit_inherited_slots"):
-        band = specialist._text_bands(prs, sl, edge_probe=edge_probe)
         tpl_targets = {p.placeholder_format.idx: p for p in sl.placeholders if specialist.role(p) not in (13, 15, 16)}
+        band_fn = getattr(specialist, "_effective_band_for_slots", None)
+        band = band_fn(prs, sl, tpl_targets, edge_probe=edge_probe) if band_fn else specialist._text_bands(prs, sl, edge_probe=edge_probe)
         specialist.fit_inherited_slots(prs, tpl_targets, band)
     if sl.shapes.title and sl.shapes.title.has_text_frame:
         sl.shapes.title.text_frame.text = str(sl_spec.get("title", "")).strip()
@@ -1482,7 +1483,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             warnings.append(adv)
     if isinstance(target_n, int) and target_n > 0 and target_n != actual_slides:
         flag(f"actual_slide_count={actual_slides}, expected={target_n}")
-    if not preview_info.get("pdf_rendered") and not getattr(args, "no_preview", False):
+    if not preview_info.get("pdf_rendered") and not skip_preview:
         flag("PDF preview unavailable. Check LibreOffice and rerun build.")
     # Verify that the saved presentation really opens before accepting a review copy.
     try:

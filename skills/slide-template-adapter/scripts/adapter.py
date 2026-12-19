@@ -884,10 +884,18 @@ def _effective_band_for_slots(doc, slide, targets, edge_probe=None):
         if ew <= 0 or eh <= 0:
             continue
         wide = ew >= round(width * 0.55)
-        horiz_overlap = (not slot_rects) or any(
-            min(ex + ew, sx + sw) - max(ex, sx) > 0 for sx, _, sw, _ in slot_rects
-        )
-        if not (wide or horiz_overlap):
+        if edge == "top":
+            # A narrow top corner badge only collides if a slot horizontally overlaps it AND intrudes above ey+eh.
+            overlaps = (not slot_rects) or any(
+                min(ex + ew, sx + sw) - max(ex, sx) > 0 and sy < ey + eh
+                for sx, sy, sw, _ in slot_rects
+            )
+        else:
+            # A bottom footer reserves space beneath any horizontally overlapping slot (guarding against top pushdown).
+            overlaps = (not slot_rects) or any(
+                min(ex + ew, sx + sw) - max(ex, sx) > 0 for sx, _, sw, _ in slot_rects
+            )
+        if not (wide or overlaps):
             continue
         if edge == "top":
             cand_top = max(cand_top, min(round(height * 0.40), ey + eh))
@@ -910,7 +918,9 @@ def fit_inherited_slots(doc, targets, band=None):
         low = min(rect[axis] for rect in rects.values())
         high = max(rect[axis] + rect[axis + 2] for rect in rects.values())
         start_ok, end_ok = band if axis == 1 and band else (0, limit)
-        if low >= start_ok and high <= end_ok:
+        # Never perturb clean placeholders already inside page bounds over <= 3pt edge-band padding jitter.
+        tol = 38100 if (axis == 1 and band and low >= 0 and high <= limit) else 0
+        if low >= start_ok - tol and high <= end_ok + tol:
             continue
         pad = min(max(0, low), round(limit * 0.05))
         if (start_ok, end_ok) != (0, limit):
@@ -982,7 +992,9 @@ def arrange(doc, sl, body, title, item, edge_probe=None):
             assign(title, dict(box=[0.05, title_top, 0.9, title_h]))
     todo = [s for s in body if s.shape_id not in result]
     free = [i for i, p in targets.items() if role(p) in (2, 4, 7, 18) and i not in used]
-    if len(free) >= len(todo):
+    text_free = sum(role(targets[i]) != 18 for i in free)
+    text_todo = sum(is_text(s) for s in todo)
+    if len(free) >= len(todo) and text_free >= text_todo:
         for obj in sorted(todo, key=lambda s: not is_text(s)):
             valid = [i for i in free if role(targets[i]) != 18 or not is_text(obj)]
             if not valid:

@@ -1,28 +1,16 @@
-# Reviewer Guide — 5 分钟离线复核手册（`figure-text-bilingual-fixer` v2.0.0）
+# Reviewer Guide — 5 分钟离线复核手册（`figure-text-bilingual-fixer` v6.1.0）
 
-本手册用于评审在无外网、无在线生图模型的干净环境中，快速验证本 Skill 的核心能力、反作弊门禁与零回退质量。
+本手册用于评审在无外网、无在线生图模型的干净环境中，快速验证本 Skill 的核心能力、反作弊门禁与零假 `partial` 交付质量。
 
 ## 1. 一键运行全量单测与对抗消融（~3 秒）
-在 Skill 根目录执行：
-
 ```bash
 python3 -B -m unittest discover -s tests -v
 python3 -B benchmarks/run_ablation.py
 ```
-
-预期结果：
-- 单元测试全部 `OK`（`skipped=0`），零 `__pycache__` 写入；
-- 消融基准所有探针均显示 `[PASS]`，汇总为满分通过。
+预期结果：单元测试全部 `OK`（`skipped=0`），零 `__pycache__` 写入；消融基准全部探针 `[PASS]`。
 
 ## 2. 重点核查的 4 项工程增益
-1. **生图模型漂移清零（`test_composite_eliminates_drift_and_resizes`）**：输入与原图尺寸不一致且框外携带全局扩散噪声的模型编辑图，经 `label_fix_guard.py composite` 自动对齐与向内羽化回贴后，`after_outside_changed_pixels == 0`、`after_protected_mae == 0.0`，同时在工作区生成 `audit_sheet.png` 供视觉核验。
-2. **自动字体发现与标尺网格（`test_init_generates_grid_and_discovers_fonts`）**：`init` 自动扫描容器字体写入 `starter.json`，并输出带坐标刻度的 `grid_overlay.png`。
-3. **双语两行与排版保真（`test_regression.py` + `test_integrity.py`）**：拦截双语漏行、与背景同色的不可见文字、低对比度灰字（`contrast_p10 < 3.0`）、覆盖保护框、超出 `pt/px` 字号规则以及数字与单位（如 `12 mW`）错误断行。
-4. **交付防篡改闭环（`test_e2e_labels_and_verify`）**：若在 `build` 完成后替换 `figure.png` 或伪造 `layout.json` 中可见像素计数，`build --strict` 与交付目录内的 `verify_labels_fix.py` 均立刻返回非零退出码并精确定位原因。
-
-## 3. CLI 帮助冒烟（Python 3.9–3.14 兼容）
-```bash
-python3 -B scripts/label_fix_guard.py --help
-python3 -B scripts/label_fix_guard.py composite --help
-python3 -B scripts/typeset.py --help
-```
+1. **原生生图全画布零假 `partial`（`tests/test_v61_upgrades.py`）**：模拟整图算法流程图 `terms.json` 转中文与长标题+阈值删除场景，验证 `init` 自动推断 `requested_language_mode` 与 `model_full_canvas`，`build` 在存在软告警（如尺寸微变、词表补充项或保护区 MAE 提示）时仍如实输出 `status: "completed"` 并保留全部审计告警，同时自动清理 `/app/output/` 临时草稿图。
+2. **可选局部零漂移回贴（`test_composite_eliminates_drift_and_resizes`）**：对分辨率偏移且携带全画布扩散噪声的模型编辑图，`composite --tone-match` 利用 2px 中位环校准与向内羽化实现 `after_outside_changed_pixels == 0`、`after_protected_mae == 0.0`。
+3. **原子科学排版与双语保真（`test_regression.py` + `test_integrity.py` + `test_v61_upgrades.py`）**：保护科学计数法/复合单位/`p < 0.001`/`95% CI` 不断行，支持 `"background": "auto"` 中位底色采样与 `contrast_p10 >= 3.0`。
+4. **严格门禁与交付防篡改（`--strict` + `verify_labels_fix.py`）**：`--strict` 模式对全部硬错误与软告警返回非零退出码；独立验真脚本核对成品图 SHA-256 与标签核验状态。

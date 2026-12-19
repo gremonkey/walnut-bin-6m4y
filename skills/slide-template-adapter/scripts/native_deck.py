@@ -304,6 +304,16 @@ def select_layout(doc, item, n):
     if type(mi) != int or not 0 <= mi < len(doc.slide_masters):
         raise ValueError("unknown master")
     layouts = doc.slide_masters[mi].slide_layouts
+    if len(layouts) == 0:
+        raise ValueError("template master has no layouts")
+    if "layout_index" not in item and item.get("layout_name"):
+        want = str(item["layout_name"]).strip()
+        li = next((j for j, l in enumerate(layouts) if l.name == want), None)
+        if li is None:
+            li = next((j for j, l in enumerate(layouts) if l.name.strip().casefold() == want.casefold()), None)
+        if li is None:
+            raise ValueError("unknown layout name: " + want)
+        return layouts[li], li
     li = item.get("layout_index", 0 if n == 1 or len(layouts) == 1 else 1)
     if type(li) != int or not 0 <= li < len(layouts):
         raise ValueError("unknown layout")

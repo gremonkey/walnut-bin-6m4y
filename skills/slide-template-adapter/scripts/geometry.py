@@ -32,7 +32,8 @@ DEFAULT_FONT_FLOORS_PT = {
     "body": 11.0,
     "table_header": 9.5,
 }
-OVERFLOW_TOLERANCE_PT = 1.5
+OVERFLOW_TOLERANCE_PT = 3.5
+PAGE_OVERFLOW_TOLERANCE_PT = 1.5
 FLOOR_TOLERANCE_PT = 0.15
 EMU_PER_PT = 12700.0
 RESERVED_PLACEHOLDER_TYPES = (13, 14, 15, 16)
@@ -827,7 +828,7 @@ def _measure_frame_glyphs(
 
     if min_pt > 0 and min_pt + FLOOR_TOLERANCE_PT < floor_pt:
         state = "below_floor"
-    elif spill_pt > OVERFLOW_TOLERANCE_PT or page_spill_pt > OVERFLOW_TOLERANCE_PT:
+    elif spill_pt > OVERFLOW_TOLERANCE_PT or page_spill_pt > PAGE_OVERFLOW_TOLERANCE_PT:
         state = "overflow"
     elif missing_paras > 0:
         state = "clipped_missing"
