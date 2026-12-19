@@ -1,4 +1,4 @@
-# 学术 PPT 工程领域规则与规格字段字典（v4.1.2）
+# 学术 PPT 工程领域规则与规格字段字典（v6.0.0）
 
 ## 1. 证据锚定与易混数据核对
 - **物理定位规则**：PDF 锚点填 `page` 与 `locator: "p. 3"`（二者必须一致）；Markdown 填精确唯一章节标题或 `L8-L12`；CSV/纯文本填行号 `L3`；源 PPTX 填 `slide` 与 `locator: "Slide 2"`。同一范围内重复短句须补上下文消除歧义。
@@ -13,7 +13,9 @@
 - **`media_side`**：`"left"`（左图右结论）或 `"right"`（左要点右图表/表格，默认）；自动保留页眉与页底来源脚注安全带。
 - **`table`**：`{"headers": [...], "rows": [...]}` 或 `{"source_rel": "results.csv", "columns": [...], "max_rows": 8}`；采用比例归一化列宽（`sum(widths) == total_w`，杜绝第 0 列压扁），并自动继承母版主题强调色。
 - **`chart`**：`{"source_rel": "data.csv", "category": "Site", "series": ["Rainfall (mm)"], "kind": "column|bar|line", "axis_title": "...", "axis_format": "0.0%"}`。
-- **`pdf_crop`**：`{"source_rel": "paper.pdf", "page": 3, "rect_pt": [40, 100, 490, 370]}`（未旋转页左上角为原点的 PDF 点坐标，须配 `caption` 与同文件同页锚点）。
+- **复合单位、正负号与比较符审计（`quantity_audit`）**：引擎使用结构化 `parse_quantities` 完整识别带空格、换行、比较符（`<`/`>`/`≤`/`≥`）、正负号与指数的复合单位（如 `mA cm⁻²`、`mg L⁻¹`、`1.5 × 10⁻³ mol L⁻¹`、`-10.50 mV`、`<0.50 mg/L`），并自动将 `±` 共享单位传播至均值；非阻断输出分子截断、符号反转与比较符丢失告警至 `claim-source-map.json["quantity_audit"]` 与 `warnings[]`。
+- **`pdf_crop` 与双栏/旋转页图注匹配**：`{"source_rel": "paper.pdf", "page": 3, "rect_pt": [40, 100, 490, 370]}`（采用视觉展示坐标 `pg.rect`，兼容 `rotation ∈ {0, 90, 180, 270}` 旋转页，须配 `caption` 与同文件同页锚点）；`init` 发现 `pdf_figure_candidates` 时按水平同栏重叠匹配图注，避免双栏论文误配对栏图号。
+- **原生图表负值柱向与工作簿一致性**：`add_chart` 自动对柱/条图写 `<c:invertIfNegative val="0"/>` 与 `<c:crosses val="autoZero"/>` 并保留正负两端余量；保存后自动核验内嵌 `.xlsx` 与 `<c:numCache>` 双向一致（`chart_parity`），并在真 PDF 存在时通过向量矩形方向审计输出非阻断 `chart_orientation` 提示。
 - **`edit_existing` 局部编辑（`patches` + `chart`）**：
   - `patches`: `[{"shape_id": 5, "old": "完整含单位原短语", "new": "新短语"}]`（严禁截断更长数字或单位的一半；严禁与整页 `title`/`bullets` 重写混用）；
   - 改图默认锁分类顺序、系列名/单位与轴上下界，仅工单明确授权时开启 `allow_category_change` / `allow_series_rename` / `allow_axis_change`；未改页面由 XML/图表/图片 SHA-256 严格守护。
@@ -25,5 +27,5 @@
 - **控时**：`time_budget_minutes >= 3` 时，`usable_seconds = time_budget_minutes * 60 - 60`，`page-audit.json` 同时核算计划秒数与口语语速估算时长（英文约 135 词/分、中文约 210 字/分）。
 - **结构化讲稿**：`speaker_notes` 可填纯字符串，也可填 `{"transition": "承上启下句", "emphasis": "读图与核心结论强调", "backup": "延伸细节与边界提醒"}`；讲稿内计时提示（如 `60 seconds`、`Slide 2`）不会误触发论文数值报错；若讲稿与要点 Jaccard > 0.72 会给出非阻断去复读预警。
 - **省略日志与敌对 Q&A**：顶层可写 `omitted_items: ["省略内容及原因"]` 与 `backup_qa: [{"question": "混杂因素/外推性提问", "answer": "有据回应"}]`，自动汇入 `speaker-notes.md` 与 `result.json`。
-- **标题/页脚零误伤 `fixfit` 与 PyMuPDF PDF 几何审计**：`from_template` 模式下 LibreOffice 导出真 PDF 后，PyMuPDF 自动执行两项后验检查：(1) 排除页眉/页脚安全带检出正文区真实出界并最多执行 2 轮温和正文缩调（严禁触碰 `idx == 0` 标题、页脚/页码占位符与母版继承字号，正文保底 `>= 13 pt`）；(2) 实测每页真实文本块与前景图边界框，检测文本-文本重叠、文本-图像重叠、页外裁切与拥挤溢出，输出至 `page-audit.json["pages"][i]["pdf_geometry"]` 与 `pdf_geometry_summary`（均为非阻断提示，缺少 LibreOffice/PyMuPDF 时静默跳过）。
+- **标题/页脚零误伤且不优即回退 `fixfit` 与 PyMuPDF PDF 几何审计**：`from_template` 模式下 LibreOffice 导出真 PDF 后，PyMuPDF 自动执行两项后验检查：(1) 排除页眉/页脚安全带检出正文区真实出界并最多执行 2 轮温和正文缩调（严禁触碰 `idx == 0` 标题、页脚/页码占位符与母版继承字号，正文保底 `>= 13 pt`），每轮执行前保存快照并在未减少溢出、引发新碰撞或渲染异常时自动回退；(2) 实测每页真实文本块与前景图边界框，检测文本-文本重叠、文本-图像重叠、页外裁切与拥挤溢出，输出至 `page-audit.json["pages"][i]["pdf_geometry"]` 与 `pdf_geometry_summary`（均为非阻断提示，缺少 LibreOffice/PyMuPDF 时静默跳过）。
 - **CI 区间与讲稿一致性非阻断审计**：自动核对显式置信区间（如 `95% CI [1.5, 2.7]`、`95% 置信区间（−2.5，−1.1）`）的端点顺序、置信水平及讲稿 `±` 误差与正文/原引的一致性，异常写入 `warnings[]` 与 `claim-source-map.json["ci_notes_warnings"]`，绝不阻断交付或降级为 `partial`。

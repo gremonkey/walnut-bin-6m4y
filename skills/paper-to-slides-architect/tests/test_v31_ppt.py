@@ -213,7 +213,9 @@ class TestPpt08V31(unittest.TestCase):
             "| Cu-Ag | 88.4 | 350 | 2.86 |\n"
         )
         anc = {"source_rel": "p.md", "locator": "Results", "quote": "| Cu-Ag | 88.4 | 350 | 2.86 |"}
-        ev.check_slide({"title": "**Cu-Ag** hits 88.4% at 350 mA and 2.86 V", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
+        ev.check_slide({"title": "**Cu-Ag** hits 88.4% at 350 mA cm-2 and 2.86 V", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
+        with self.assertRaises(ValueError):
+            ev.check_slide({"title": "Cu-Ag at 350 mA", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
         with self.assertRaises(ValueError):
             ev.check_slide({"title": "Cu-Ag at 2.86 mA", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
 

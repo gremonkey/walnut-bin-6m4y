@@ -5,10 +5,11 @@
    - `terms.json` 含显式 `source/target`（或 `original/replacement`、`before/after`）时严格按给定方向；
    - 仅含 `en/zh` 双列时，目标语言为 `en` 按 `zh → en` 核验，为 `zh` 按 `en → zh` 核验；
    - 若参考词表包含原图中确实不存在的条目，须在 `labels-spec.json` 的 `not_in_figure_terms` 中逐项登记并说明原因，不得静默忽略或虚构修改。
-2. **双语与删除特例**：
-   - `requested_language_mode == "bilingual"` 时，每条普通译文必须设置两行 `display_text`（例如 `"特征提取\nFeature Extraction"`）；
+2. **双语、行序、未改标签与删除特例**：
+   - `requested_language_mode == "bilingual"` 时，每条普通译文必须设置两行 `display_text`（例如 `"特征提取\nFeature Extraction"`）；支持通过 `bilingual_order`（`"zh-en"` 或 `"en-zh"`，或 `requested_language_mode` 直接写 `"zh-en"`/`"en-zh"`）强制锁死双语上下行顺序；
    - 双语同时纠错（如原文 `Guage` 改为中文 `雨量计` 且英文修正为 `Gauge`）时，保持 `original_text: "Guage"`，设 `approved_secondary: "Gauge"` 与 `display_text: "雨量计\nGauge"`；
    - 中英共用科学符号/缩写（如 `MMPs`、`pH`、`DNA`）无需强行双行，写明 `shared_label_reason` 即可；
+   - 明确不需改动的未改标签可记为 `action: "keep"`（`expected_text == original_text`），其 `box` 自动加入零漂移保护区（0 像素改动）；
    - 删除标签或多余阈值设 `action: "delete"`、`expected_text: ""`、`display_text: ""`。
 3. **字体与尺寸约束**：
    - `init` 自动扫描容器已安装 CJK/Latin 字体并填入 `labels-spec.starter.json` 的 `font_file`（也支持填 `"AUTO"` / `"AUTO_CJK"` / `"AUTO_LATIN"` 自动解析）；
@@ -45,7 +46,10 @@ Hard rules:
 | 字段 | 适用模式 | 说明 |
 |---|---|---|
 | `edit_mode` | 通用 | `model_composite`（轨道 A 零漂移回贴）/ `model_full_canvas`（整图模型重排）/ `typeset`（轨道 B 精排）/ `external` |
-| `requested_language_mode` | 通用 | `zh` / `en` / `bilingual` |
+| `requested_language_mode` | 通用 | `zh` / `en` / `bilingual`（亦兼容 `zh-en` / `en-zh`） |
+| `bilingual_order` | `bilingual` | 可选 `"zh-en"` 或 `"en-zh"`，强约束双语两行上下顺序 |
+| `labels[].action` | 通用 | 默认替换；`"delete"` 清空标签；`"keep"` 锁定未改标签零像素漂移 |
+| `labels[].rotate_degrees` | `typeset` | 可选 `90` / `-90` / `270`，用于纵轴竖排科学标签 |
 | `composite_report` | `model_composite` | `/app/work` 下的回贴报告文件名（默认 `composite-report.json`） |
 | `typeset_report` | `typeset` | `/app/work` 下的排版报告文件名（默认 `layout.json`） |
 | `protected_boxes` | 通用 | 禁止改动的邻近图形像素框列表 `[[x1,y1,x2,y2], ...]` |

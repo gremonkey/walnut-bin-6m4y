@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native academic slides. Specialist module: editor, v4.1.3."""
+"""Native academic slides. Specialist module: editor, v6.0.0."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ import native_deck as native
 import evidence
 import editor as specialist
 
-ENGINE_VERSION = "4.1.3"
+ENGINE_VERSION = "6.0.0"
 DEFAULT_PPTX_NAME = "academic-presentation.pptx"
 
 
@@ -165,7 +165,7 @@ def _extract_pdf_text(path: pathlib.Path) -> tuple[str, str]:
     if pdftotext:
         try:
             p = subprocess.run(
-                [pdftotext, "-layout", str(path), "-"], capture_output=True, text=True, timeout=30
+                [pdftotext, "-layout", str(path), "-"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30
             )
             if p.returncode == 0 and p.stdout.strip():
                 return "\n\n".join(
@@ -600,6 +600,7 @@ def _try_render_previews(
                     str(temp),
                     str(pptx_path.resolve()),
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=80,
                 env=env,
@@ -635,6 +636,7 @@ def _try_render_previews(
                         str(pdf_path),
                         str(output_dir / prefix),
                     ],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=50,
                 )
@@ -1224,8 +1226,6 @@ def cmd_build(args: argparse.Namespace) -> int:
         seen.add(snum)
         if sl.get("seconds") is not None and not 0 < float(sl["seconds"]) < float("inf"):
             errors.append(f"Slide {snum}: expected a positive time")
-        if sl.get("patches") and sl.get("bullets"):
-            errors.append("Choose patches or a full body replacement")
         if spec.get("mode") != "edit_existing" and sl.get("patches"):
             errors.append("patches require edit_existing")
         if not title and not specific:
@@ -1289,7 +1289,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                         source_slide=snum,
                         shape_ids=[p["shape_id"] for p in sl.get("patches", [])],
                         images=[p["image_rel"] for p in sl.get("patches", []) if p.get("image_rel")],
-                        chart=evidence.chart_rows(input_dir, sl["chart"]) if sl.get("chart") else None,
+                        chart=evidence.chart_rows(input_dir, sl["chart"]) if (sl.get("chart") and sl["chart"].get("source_rel")) else None,
                     )
                 )
             else:
@@ -1373,6 +1373,11 @@ def cmd_build(args: argparse.Namespace) -> int:
     if len(diffs) != len(slides_spec):
         errors.append("slide numbering gap or missing diff; inspect spec")
     warnings.extend(build_notes)
+    for d in diffs:
+        for aw in d.get("axis_warnings") or []:
+            warnings.append(f"p{d.get('slide_number', '?')}: {aw}")
+        for cw in d.get("cross_object_warnings") or []:
+            warnings.append(f"p{d.get('slide_number', '?')}: {cw}")
 
     expected_min = len(slides_spec) if spec.get("mode", "from_template") != "edit_existing" else 1
     pptx_ok, actual_slides, pptx_errs = _verify_pptx_package(pptx_path, expected_min)
@@ -1405,6 +1410,136 @@ def cmd_build(args: argparse.Namespace) -> int:
                  for i, sl in enumerate(saved.slides, 1)]
         quality = dict(pages=pages, issues=[], audit_unavailable=str(exc),
                        template_parts=0, template_parts_changed=[])
+
+    # Safe non-blocking post-edit PDF overflow/collision check with strict auto-revert on non-improvement
+    post_edit_refit: dict[str, Any] = {"state": "skipped_clean", "reverted": False, "repairs": []}
+    if (
+        spec.get("mode") == "edit_existing"
+        and preview_info.get("pdf_rendered")
+        and preview_info.get("pdf_file")
+        and "audit_unavailable" not in quality
+    ):
+        def _edit_geo_score(q_obj: dict[str, Any], target_pages: set[int]) -> tuple[int, int]:
+            clip_cnt, col_cnt = 0, 0
+            for pg in q_obj.get("pages") or []:
+                if not isinstance(pg, dict) or int(pg.get("page", 0)) not in target_pages:
+                    continue
+                g = pg.get("pdf_geometry") or {}
+                if not g.get("available"):
+                    continue
+                clip_cnt += int(g.get("clipped_body_text_count", 0))
+                col_cnt += len(g.get("text_overlaps") or []) + len(g.get("text_image_overlaps") or [])
+            return clip_cnt, col_cnt
+
+        edited_text_shapes: dict[int, set[int]] = {}
+        for d in diffs:
+            if d.get("action") != "localized_update":
+                continue
+            pnum = int(d["slide_number"])
+            t_ids = {
+                int(op["shape_id"])
+                for op in d.get("operations", [])
+                if op.get("operation") in ("title", "body", "replace_text", "replace_paragraphs")
+                and op.get("shape_id") is not None
+            }
+            if t_ids:
+                edited_text_shapes[pnum] = t_ids
+
+        offending_targets: dict[int, set[int]] = {}
+        for pg in quality.get("pages") or []:
+            pnum = int(pg.get("page", 0))
+            if pnum not in edited_text_shapes:
+                continue
+            g = pg.get("pdf_geometry") or {}
+            if not g.get("available"):
+                continue
+            if int(g.get("clipped_body_text_count", 0)) > 0 or g.get("text_overlaps") or g.get("text_image_overlaps"):
+                offending_targets[pnum] = edited_text_shapes[pnum]
+
+        if offending_targets:
+            import tempfile
+            target_pages = set(offending_targets)
+            prev_clip, prev_col = _edit_geo_score(quality, target_pages)
+            prev_preview = dict(preview_info)
+            prev_quality = quality
+            untouched_hashes_before = {
+                i + 1: native.snapshot(sl)
+                for i, sl in enumerate(saved.slides)
+                if (i + 1) not in {int(d["slide_number"]) for d in diffs}
+            }
+            with tempfile.TemporaryDirectory(prefix="edit_refit_bak_") as bak_td:
+                bak_dir = pathlib.Path(bak_td)
+                bak_pptx = bak_dir / pptx_path.name
+                shutil.copyfile(pptx_path, bak_pptx)
+                bak_pdf = None
+                if prev_preview.get("pdf_file") and (output_dir / prev_preview["pdf_file"]).is_file():
+                    bak_pdf = bak_dir / prev_preview["pdf_file"]
+                    shutil.copyfile(output_dir / prev_preview["pdf_file"], bak_pdf)
+                bak_pngs = []
+                for pnm in prev_preview.get("png_previews") or []:
+                    if (output_dir / pnm).is_file():
+                        shutil.copyfile(output_dir / pnm, bak_dir / pnm)
+                        bak_pngs.append(pnm)
+
+                def _revert_edit_refit(reason: str) -> None:
+                    shutil.copyfile(bak_pptx, pptx_path)
+                    if bak_pdf is not None and prev_preview.get("pdf_file"):
+                        shutil.copyfile(bak_pdf, output_dir / prev_preview["pdf_file"])
+                    for cur_png in output_dir.glob(f"{pptx_path.stem}-slide*.png"):
+                        cur_png.unlink(missing_ok=True)
+                    for pnm in bak_pngs:
+                        shutil.copyfile(bak_dir / pnm, output_dir / pnm)
+                    post_edit_refit.update({"state": "reverted", "reverted": True, "reason": reason})
+                    warnings.append(f"post_edit_refit reverted ({reason}); kept clean pre-refit edit")
+
+                try:
+                    repairs = native.safe_post_edit_refit_edited_shapes(pptx_path, offending_targets)
+                    if not repairs:
+                        post_edit_refit["state"] = "skipped_at_floor"
+                    else:
+                        cand_preview = _try_render_previews(pptx_path, output_dir, skip=False)
+                        if not cand_preview.get("pdf_rendered") or not cand_preview.get("pdf_file"):
+                            _revert_edit_refit("trial_render_failed")
+                        else:
+                            cand_saved = Presentation(str(pptx_path))
+                            untouched_ok = all(
+                                native.snapshot(cand_saved.slides[pn - 1]) == h
+                                for pn, h in untouched_hashes_before.items()
+                                if 1 <= pn <= len(cand_saved.slides)
+                            )
+                            cand_quality = audit_deck(pptx_path, spec, input_dir, cand_preview)
+                            cand_clip, cand_col = _edit_geo_score(cand_quality, target_pages)
+                            strictly_better = (
+                                (cand_clip + cand_col) < (prev_clip + prev_col)
+                                and cand_clip <= prev_clip
+                                and cand_col <= prev_col
+                            )
+                            if untouched_ok and strictly_better:
+                                saved = cand_saved
+                                preview_info = cand_preview
+                                quality = cand_quality
+                                refitted_pages = {int(r["slide"]) for r in repairs}
+                                for d in diffs:
+                                    if d.get("action") == "localized_update" and int(d["slide_number"]) in refitted_pages:
+                                        d["after_sha256"] = native.snapshot(saved.slides[int(d["slide_number"]) - 1])
+                                        d["post_edit_refit"] = [r for r in repairs if int(r["slide"]) == int(d["slide_number"])]
+                                post_edit_refit.update({
+                                    "state": "accepted",
+                                    "reverted": False,
+                                    "repairs": repairs,
+                                    "before": {"clipped_body_text": prev_clip, "collisions": prev_col},
+                                    "after": {"clipped_body_text": cand_clip, "collisions": cand_col},
+                                })
+                            else:
+                                reason = "untouched_slide_drift" if not untouched_ok else "no_geometry_improvement"
+                                _revert_edit_refit(reason)
+                                preview_info = prev_preview
+                                quality = prev_quality
+                except Exception as exc:
+                    _revert_edit_refit(f"error:{type(exc).__name__}")
+                    preview_info = prev_preview
+                    quality = prev_quality
+    quality["post_edit_refit"] = post_edit_refit
     try:
         specialist.review(saved, spec, input_dir, diffs)
     except Exception as exc:
@@ -1463,6 +1598,19 @@ def cmd_build(args: argparse.Namespace) -> int:
             for item in quality["visual_comparison"].get("pages", []):
                 if item["action"] == "preserved" and item["changed_percent"]:
                     warnings.append(f"p{item['final_page']}: compare rendered original with saved page")
+            orig_pdf_path = quality["visual_comparison"].get("original_pdf")
+            if orig_pdf_path and spec.get("mode") == "edit_existing":
+                rdiff = native.audit_render_pixel_diff(
+                    evidence.source(input_dir, spec["starting_deck_rel"]),
+                    pptx_path,
+                    orig_pdf_path,
+                    output_dir / preview_info["pdf_file"],
+                    diffs,
+                    try_import_pymupdf(),
+                )
+                quality["render_diff_audit"] = rdiff
+                for adv in rdiff.get("advisories") or []:
+                    warnings.append(f"render_diff:{adv}")
         except Exception as err:
             warnings.append("Before/after comparison: " + str(err))
     if preview_info.get("pdf_file"):
@@ -1690,10 +1838,24 @@ def cmd_build(args: argparse.Namespace) -> int:
                 lines.append("新增页　" + d["after_title"])
             for op in d.get("operations", []):
                 label = op.get("shape_name", "演讲备注")
-                if "cell" in op:
+                if "cell" in op and isinstance(op["cell"], list):
                     label += f"（第 {op['cell'][0] + 1} 行第 {op['cell'][1] + 1} 列）"
                 if op["operation"] == "replace_image":
                     lines.append(f"- {label}　换用 {op['image_rel']}，在原图框内等比居中。")
+                elif op["operation"] == "update_chart_point":
+                    lines.append(
+                        f"- {label}　{op['series']} / {op['category']}（{op['sheet']}!{op['cell']}）　{op['before_value']} → {op['after_value']}"
+                    )
+                    if op.get("workbook_verified"):
+                        lines.append("  已双向回读核对图表 XML 缓存与内嵌工作簿单元格（保留原数字格式）。")
+                elif op["operation"] == "update_chart_title":
+                    lines.append(
+                        f"- {label}　更新图表标题（{op.get('target', 'chart_title')}）　{short(op['before'])} → {short(op['after'])}，内嵌工作簿零改动。"
+                    )
+                elif op["operation"] == "nudge_chart_label":
+                    lines.append(
+                        f"- {label}　微调数据标签 {op['series']} / {op['category']}（pos={op.get('position') or 'manual'}, dx={op.get('dx')}, dy={op.get('dy')}），内嵌工作簿零改动。"
+                    )
                 elif op["operation"] == "replace_chart_data":
                     old_chart, new_chart = op["before"], op["after"]
 
@@ -1719,7 +1881,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                         lines.append(f"- {label}　{series} / {category}　{value(a)} → {value(b)}")
                 else:
                     lines.append(f"- {label}　{short(op['before'])} → {short(op['after'])}")
-                if op.get("workbook_verified"):
+                if op.get("workbook_verified") and op.get("operation") == "replace_chart_data":
                     lines.append(f"  数据文件 {op['source']['source']}，已核对图表和内嵌工作簿。")
             lines.append("")
         keep = [str(p["page"]) for p in quality["pages"] if p.get("untouched_xml")]

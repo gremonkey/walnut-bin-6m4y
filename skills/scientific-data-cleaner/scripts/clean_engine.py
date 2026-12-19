@@ -17,6 +17,7 @@ import math
 import pathlib
 import re
 from decimal import Decimal, InvalidOperation, localcontext
+from fractions import Fraction
 from typing import Any
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -37,7 +38,7 @@ from core_guardrails import (
     write_text_lf,
 )
 
-ENGINE_VERSION = "4.0.0"
+ENGINE_VERSION = "6.0.0"
 
 SKIP_META = {"case.json", "sample-case.json", "task.md", "readme.md"}
 TABULAR_EXTS = {".csv", ".tsv"}
@@ -76,11 +77,16 @@ ND_LOD_RE = re.compile(
     r"<\s*(?:lod|loq|\d+(?:\.\d+)?(?:\s*[a-zA-Z/%μµ]+)?)|未检出|低于检出限|低于定量限)$",
     re.I,
 )
+_ND_EXACT_RE = re.compile(r"^(?:nd|n\.d\.|not\s*detected|未检出)$", re.I)
 NUM_PURE_RE = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 SCI_X10_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*[x×\*]\s*10\^([+-]?\d+)$", re.I)
 NUM_WITH_UNIT_RE = re.compile(
     r"^\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*([a-zA-Z%μµ°℃][a-zA-Z0-9%μµ°℃/\^\-\._ ]*)\s*$"
 )
+_UNIT_TAIL = r"[a-zA-Z%μµ°℃Ω][a-zA-Z0-9%μµ°℃Ω/\^\-\._ ·⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]*"
+_LONG_INT_ID_RE = re.compile(r"^[+-]?\d{16,}$")
+_LEADING_ZERO_ID_RE = re.compile(r"^0\d+$")
+_SUP_TRANS = str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789")
 ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 FULLWIDTH_RE = re.compile(r"[\uFF01-\uFF5E\u3000]")
 MOJIBAKE_RE = re.compile(r"(?:Ã.|Â[\u0080-\u00bf]|Â(?=\s|$)|â€[“”–—]|â‰[¤¥]|Î¼|\uFFFD)")
@@ -208,6 +214,8 @@ def _decode_bytes_with_faults(raw: bytes) -> tuple[str, list[str], str]:
     encoding_used = "utf-8"
     if len(raw) == 0:
         return "", ["empty_file"], "empty"
+    txt = ""
+    decoded_direct = False
     if raw.startswith(b"\xef\xbb\xbf"):
         faults.append("utf8_bom_present")
         raw_body = raw[3:]
@@ -216,33 +224,37 @@ def _decode_bytes_with_faults(raw: bytes) -> tuple[str, list[str], str]:
         faults.append("utf16_bom_present")
         try:
             txt = raw.decode("utf-16")
-            return txt, faults, "utf-16"
+            encoding_used = "utf-16"
+            decoded_direct = True
+            raw_body = b""
         except Exception:
             raw_body = raw
     else:
         raw_body = raw
 
-    if b"\x00" in raw_body[:4096]:
-        return "", faults + ["binary_null_bytes"], "binary"
+    if not decoded_direct:
+        if b"\x00" in raw_body[:4096]:
+            return "", faults + ["binary_null_bytes"], "binary"
 
-    txt = ""
-    for enc in ("utf-8", "gb18030", "cp1252", "latin-1"):
-        try:
-            txt = raw_body.decode(enc)
-            if enc != "utf-8":
-                faults.append(f"non_utf8_encoding:{enc}")
-                encoding_used = enc
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        txt = raw_body.decode("utf-8", errors="replace")
-        faults.append("utf8_decode_replacement")
-        encoding_used = "utf-8-replace"
+        for enc in ("utf-8", "gb18030", "cp1252", "latin-1"):
+            try:
+                txt = raw_body.decode(enc)
+                if enc != "utf-8":
+                    faults.append(f"non_utf8_encoding:{enc}")
+                    encoding_used = enc
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            txt = raw_body.decode("utf-8", errors="replace")
+            faults.append("utf8_decode_replacement")
+            encoding_used = "utf-8-replace"
 
     if "\r\n" in txt or "\r" in txt:
         faults.append("crlf_or_cr_line_endings")
         txt = txt.replace("\r\n", "\n").replace("\r", "\n")
+    if ZERO_WIDTH_RE.search(txt[:8000]):
+        faults.append("zero_width_chars_detected")
     if MOJIBAKE_RE.search(txt[:8000]):
         faults.append("mojibake_pattern_detected")
     if FULLWIDTH_RE.search(txt[:8000]):
@@ -260,8 +272,26 @@ def _sniff_delimiter(txt, ext):
 
 
 _NUMERAL = r"[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)"
+_COMPONENT = rf"{_NUMERAL}(?:[eE][+-]?\d+)?"
+_COMPOUND_RE = re.compile(
+    rf"(?P<first>{_COMPONENT})\s*(?P<op>±|\+/-|[-–—~至])\s*(?P<second>{_COMPONENT})"
+    rf"\s*(?P<unit>{_UNIT_TAIL})?"
+)
 _MEASURE = re.compile(
-    rf"^(?P<num>{_NUMERAL})(?:(?:[eE]|\s*[x×*]\s*10\s*\^\s*)(?P<exp>[+-]?\d+))?\s*(?P<unit>[a-zA-Z%μµ°℃Ω][a-zA-Z0-9%μµ°℃Ω/\^\-\._ ·²³⁻¹]*)?$"
+    rf"^(?P<num>{_NUMERAL})(?:(?:[eE]|\s*[x×·*]\s*10\s*\^\s*)(?P<exp>[+-]?\d+))?\s*(?P<unit>{_UNIT_TAIL})?$"
+)
+_SUP_EXP_RE = re.compile(
+    rf"^(?P<num>{_NUMERAL})\s*[x×·*]\s*10(?P<sup_exp>[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)(?P<tail>\s*[a-zA-Z%μµ°℃Ω].*|)$"
+)
+_COMP_MEASURE_RE = re.compile(
+    rf"^(?P<comp><=|>=|[<>≤≥])?\s*(?P<body_num>{_NUMERAL})"
+    r"(?:(?P<e_part>[eE][+-]?\d+)|(?:\s*[x×·*]\s*10\s*(?:\^\s*(?P<caret_exp>[+-]?\d{1,4})|(?P<sup_exp>[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,4}))))?"
+    rf"\s*(?P<unit>{_UNIT_TAIL})?$"
+)
+_ZERO_LITERAL_RE = re.compile(
+    r"^[+−-]?(?:0+(?:\.0*)?|\.0+)"
+    r"(?:(?:[eE][+−-]?\d+)|(?:\s*[x×·*]\s*10\s*(?:\^\s*[+−-]?\d{1,4}|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,4})))?"
+    rf"\s*(?P<unit>{_UNIT_TAIL})?$"
 )
 
 
@@ -281,34 +311,211 @@ def _number(s):
 DEFAULT_TEXT_MARKERS = {s for s in SENTINEL_TOKENS if _number(s) is None}
 
 
-def _classify_cell(raw_val, sentinels=None):
+def _is_zero_like_token(token: str) -> tuple[bool, str]:
+    """Lexically inspect whether a token represents zero (plain, scientific, or unit-bearing) without float underflow."""
+    norm_s, _ = _normalize_text_cell(str(token or ""))
+    if not norm_s:
+        return False, ""
+    m = _ZERO_LITERAL_RE.fullmatch(norm_s)
+    if not m:
+        return False, ""
+    return True, (m.group("unit") or "").strip()
+
+
+def _is_long_numeric_id(token: str) -> bool:
+    return bool(_LONG_INT_ID_RE.fullmatch(str(token or "").strip()))
+
+
+def _is_leading_zero_id(token: str) -> bool:
+    return bool(_LEADING_ZERO_ID_RE.fullmatch(str(token or "").strip()))
+
+
+def parse_reversible_measurement(raw_val: str) -> dict[str, Any] | None:
+    """Parse comparator + printed/ASCII scientific notation + unit into exact reversible Decimal parts."""
+    s, norm_faults = _normalize_text_cell(str(raw_val or ""))
+    if not s:
+        return None
+    literal = s.replace("−", "-")
+    m = _COMP_MEASURE_RE.fullmatch(literal)
+    if not m:
+        return None
+    comp = (m.group("comp") or "").strip()
+    mantissa = m.group("body_num").replace(",", "")
+    e_part = m.group("e_part")
+    caret_exp = m.group("caret_exp")
+    sup_exp = m.group("sup_exp")
+    unit = (m.group("unit") or "").strip()
+    if sup_exp is not None:
+        exp_str = sup_exp.translate(_SUP_TRANS)
+        dec_token = f"{mantissa}e{exp_str}"
+        notation = "superscript"
+    elif caret_exp is not None:
+        dec_token = f"{mantissa}e{caret_exp}"
+        notation = "caret"
+    elif e_part is not None:
+        dec_token = f"{mantissa}{e_part}"
+        notation = "E"
+    else:
+        dec_token = mantissa
+        notation = "plain"
+    dec_val = _number(dec_token)
+    if dec_val is None or abs(dec_val.adjusted()) > 50000:
+        return None
+    source_step = Decimal(1).scaleb(dec_val.as_tuple().exponent)
+    return {
+        "raw": raw_val,
+        "normalized": s,
+        "comparator": comp,
+        "notation": notation,
+        "decimal_token": dec_token,
+        "decimal": dec_val,
+        "unit": unit,
+        "source_step": source_step,
+        "faults": norm_faults,
+    }
+
+
+def _exact_inverse_verified(
+    orig: Decimal, conv: Decimal, factor: Decimal, offset: Decimal = Decimal(0)
+) -> bool:
+    if factor <= 0:
+        return False
+    try:
+        return (Fraction(conv) - Fraction(offset)) / Fraction(factor) == Fraction(orig)
+    except Exception:
+        return False
+
+
+def _format_power10_preserving(orig: Decimal, factor: Decimal, offset: Decimal) -> str:
+    if offset == 0 and factor > 0 and factor.normalize().as_tuple().digits == (1,):
+        shifted = orig.scaleb(factor.normalize().as_tuple().exponent)
+        return format(shifted, "f")
+    return ""
+
+
+def roundtrip_convert_measurement(
+    raw_val: str,
+    target_unit: str = "",
+    unit_conversions: dict[str, Any] | None = None,
+    unit_aliases: dict[str, Any] | None = None,
+    paired_unit: str = "",
+) -> dict[str, Any]:
+    """Convert a numeric or comparator-bounded measurement with exact Decimal arithmetic and rational inverse check."""
+    parsed = parse_reversible_measurement(raw_val)
+    if parsed is None:
+        return {"ok": False, "reason": "unparseable_measurement", "raw": raw_val}
+    rule = {
+        "target_unit": target_unit,
+        "unit_conversions": unit_conversions or {},
+        "unit_aliases": unit_aliases or {},
+    }
+    inline_u = parsed["unit"]
+    paired_clean = _normalize_text_cell(paired_unit)[0] if paired_unit else ""
+    if inline_u and paired_clean and _identified_unit(inline_u, rule) != _identified_unit(paired_clean, rule):
+        return {
+            "ok": False,
+            "reason": "unit_conflict",
+            "raw": raw_val,
+            "inline_unit": inline_u,
+            "paired_unit": paired_clean,
+        }
+    resolved_u = _identified_unit(inline_u or paired_clean, rule)
+    unit_mapping: dict[str, tuple[Decimal, Decimal]] = {
+        _norm_unit_key(uk): _conversion(uv) for uk, uv in (unit_conversions or {}).items()
+    }
+    if target_unit:
+        unit_mapping.setdefault(_norm_unit_key(target_unit), (Decimal(1), Decimal(0)))
+    if resolved_u and _norm_unit_key(resolved_u) not in unit_mapping:
+        return {"ok": False, "reason": f"unmapped_unit:{resolved_u}", "raw": raw_val, "from_unit": resolved_u}
+    factor, offset = unit_mapping.get(_norm_unit_key(resolved_u), (Decimal(1), Decimal(0)))
+    orig = parsed["decimal"]
+    with localcontext() as ctx:
+        ctx.prec = max(
+            60,
+            len(orig.as_tuple().digits)
+            + len(factor.as_tuple().digits)
+            + len(offset.as_tuple().digits)
+            + abs(orig.adjusted() + factor.adjusted() - offset.adjusted())
+            + 8,
+        )
+        conv = orig * factor + offset
+        target_step = parsed["source_step"] * factor
+    fixed_render = _format_power10_preserving(orig, factor, offset)
+    comp = parsed["comparator"]
+    rendered_num = fixed_render or _format_number(conv)
+    out_unit = target_unit or resolved_u
+    reconstructed = f"{comp} {rendered_num}".strip() if comp else rendered_num
+    reconstructed_with_unit = f"{reconstructed} {out_unit}".strip() if out_unit else reconstructed
+    inv_ok = _exact_inverse_verified(orig, conv, factor, offset)
+    return {
+        "ok": True,
+        "comparator": comp,
+        "notation": parsed["notation"],
+        "decimal_token": parsed["decimal_token"],
+        "original_decimal": orig,
+        "converted_decimal": conv,
+        "from_unit": resolved_u,
+        "to_unit": out_unit,
+        "factor": str(factor),
+        "offset": str(offset),
+        "source_step": format(parsed["source_step"], "f"),
+        "target_step": format(target_step, "f"),
+        "fixed_render": fixed_render,
+        "rendered_value": reconstructed,
+        "rendered_with_unit": reconstructed_with_unit,
+        "inverse_roundtrip_exact": inv_ok,
+    }
+
+
+def _classify_cell(raw_val, sentinels=None, explicit_zero_confirmed: bool = False):
     s, faults = _normalize_text_cell(raw_val)
     sl = s.casefold()
 
     def tagged(kind, n=None, unit="", norm=None):
         # Profiles use finite floats only. Cleaning always uses the exact decimal.
-        fl = float(n) if n is not None else None
+        is_long_id = n is not None and not unit and _is_long_numeric_id(s)
+        fl = float(n) if (n is not None and not is_long_id) else None
         if fl is not None and (not math.isfinite(fl) or (fl == 0 and n != 0)):
             fl = None
         return dict(
-            kind=kind, norm=s if norm is None else norm, num=fl, unit=unit, faults=faults, decimal=n
+            kind=kind,
+            norm=s if norm is None else norm,
+            num=fl,
+            unit=unit,
+            faults=list(faults),
+            decimal=n,
+            long_numeric_id=is_long_id,
         )
 
     if not s:
         return tagged("blank_missing")
+    is_zero_tok, _zero_u = _is_zero_like_token(s)
+    if sentinels is not None and (sl in sentinels or s in sentinels):
+        if is_zero_tok:
+            if explicit_zero_confirmed:
+                return tagged("invalid_sentinel")
+        else:
+            return tagged("invalid_sentinel")
     if ND_LOD_RE.fullmatch(s):
-        return tagged(
-            "not_detected" if re.fullmatch(r"nd|n\.d\.|not\s*detected|未检出", sl) else "below_LOD"
-        )
-    markers = SENTINEL_TOKENS if sentinels is None else sentinels
-    if sl in markers:
+        return tagged("not_detected" if _ND_EXACT_RE.fullmatch(sl) else "below_LOD")
+    if sentinels is None and sl in SENTINEL_TOKENS:
         return tagged("invalid_sentinel")
     literal = s.replace("−", "-")
     # Convert only the exponent of an explicit mantissa × 10. Keep powers in units intact.
-    power = re.fullmatch(rf"({_NUMERAL})\s*×\s*10([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)(\s*[a-zA-Z%μµ°℃Ω].*|)", literal)
+    power = _SUP_EXP_RE.fullmatch(literal)
     if power:
-        exponent = power[2].translate(str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789"))
-        literal = power[1] + "×10^" + exponent + power[3]
+        exponent = power.group("sup_exp").translate(_SUP_TRANS)
+        literal = f"{power.group('num')}×10^{exponent}{power.group('tail')}"
+    compound = _COMPOUND_RE.fullmatch(literal)
+    if compound:
+        first, second = _number(compound["first"]), _number(compound["second"])
+        spread = compound["op"] in ("±", "+/-")
+        if first is None or second is None or second < (0 if spread else first):
+            return tagged("text")
+        return {
+            **tagged("uncertainty" if spread else "interval", unit=(compound["unit"] or "").strip()),
+            "components": (first, second),
+        }
     m = _MEASURE.fullmatch(literal)
     if not m:
         return tagged("text")
@@ -360,8 +567,16 @@ def _profile_table(
         nd_seen: set[str] = set()
         fault_cells = 0
         nums: list[float] = []
+        long_id_cnt = 0
+        leading_zero_cnt = 0
         for r in rows:
-            info = _classify_cell(r.get(h, ""))
+            raw_cell = r.get(h, "")
+            norm_cell = _normalize_text_cell(raw_cell)[0]
+            if _is_long_numeric_id(norm_cell):
+                long_id_cnt += 1
+            if _is_leading_zero_id(norm_cell):
+                leading_zero_cnt += 1
+            info = _classify_cell(raw_cell)
             cnt[info["kind"]] += 1
             if info["faults"]:
                 fault_cells += 1
@@ -384,6 +599,8 @@ def _profile_table(
                 "below_lod_count": cnt["below_LOD"],
                 "numeric_with_unit_count": cnt["numeric_with_unit"],
                 "text_normalization_fault_cells": fault_cells,
+                "has_long_numeric_id": long_id_cnt > 0,
+                "has_leading_zero_id": leading_zero_cnt > 0,
                 "units_observed": dict(units_seen),
                 "sentinels_observed": sorted(sentinels_seen),
                 "nd_lod_observed": sorted(nd_seen),
@@ -620,10 +837,21 @@ def cmd_init(args: argparse.Namespace) -> int:
                     {
                         "column": cp["column"],
                         "role": (
-                            "numeric_metric"
-                            if cp["column"] not in tbl["suggested_primary_key"]
-                            and (cp["numeric_min"] is not None or cp["numeric_with_unit_count"] > 0)
-                            else ("date" if "date" in cp["column"].lower() else "identifier_or_text")
+                            "identifier_or_text"
+                            if (
+                                cp["column"] in tbl["suggested_primary_key"]
+                                or cp.get("has_long_numeric_id")
+                                or cp.get("has_leading_zero_id")
+                            )
+                            else (
+                                "date"
+                                if "date" in cp["column"].lower() and cp["numeric_min"] is None
+                                else (
+                                    "numeric_metric"
+                                    if (cp["numeric_min"] is not None or cp["numeric_with_unit_count"] > 0)
+                                    else "identifier_or_text"
+                                )
+                            )
                         ),
                         "preserve_true_zero": True,
                         "missing_strategy": "tag_only_no_imputation",
@@ -770,7 +998,8 @@ def _check_rule(trule, headers):
         raise ValueError("Specify complete primary_key_columns using source names")
     if any(type(dedup[key]) != bool for key in ("enabled", "normalize_key") if key in dedup):
         raise ValueError("Use true or false for deduplication options")
-    if dedup.get("keep", "most_complete") not in ("first", "last", "most_complete"):
+    dedup_policy_mode = str(dedup.get("mode") or dedup.get("keep") or "most_complete").lower()
+    if dedup_policy_mode not in ("first", "last", "most_complete", "authority", "consistent_superset", "hold"):
         raise ValueError("Unknown deduplication policy")
     seen = set()
     bound = {}
@@ -833,9 +1062,18 @@ def _check_rule(trule, headers):
             raise ValueError(f"{c}: check physical bounds")
         if "sentinel_values" in cr and not isinstance(cr["sentinel_values"], list):
             raise ValueError(f"{c}: sentinel_values must be an array")
+        if "missing_codes" in cr and not isinstance(cr["missing_codes"], list):
+            raise ValueError(f"{c}: missing_codes must be an array")
         if "review_sentinel_candidates" in cr and not isinstance(cr["review_sentinel_candidates"], list):
             raise ValueError(f"{c}: candidate markers must be an array")
-        for field in ("preserve_raw_unit_column", "assume_target_if_unit_missing"):
+        for field in (
+            "preserve_raw_unit_column",
+            "assume_target_if_unit_missing",
+            "documented_zero_code",
+            "confirm_zero_sentinel",
+            "preserve_trailing_zeros",
+            "preserve_censored_bound",
+        ):
             if field in cr and type(cr[field]) is not bool:
                 raise ValueError(f"{c}: {field} must be true or false")
     # Resolve each rule once. For a swap or a rename chain, the input header takes precedence.
@@ -944,6 +1182,10 @@ def _execute_table_cleaning(
     cleaned_candidates: list[dict[str, Any]] = []
     status_cols_needed: set[str] = set()
     qc_cols_needed: set[str] = set()
+    bound_cols_needed: set[str] = set()
+    table_warnings: list[str] = []
+    conversion_audit: list[dict[str, Any]] = []
+    zero_warned_cols: set[str] = set()
 
     for r_idx, row in enumerate(rows, start=1):
         row_key_str = (
@@ -958,12 +1200,34 @@ def _execute_table_cleaning(
             raw_val = row.get(h, "")
             cr = col_rule_map.get(h) or {}
             rule_id = str(cr.get("rule_id") or f"RULE-{dst_h}")
-            extra_sentinels = {
-                str(x).strip().lower() for x in (cr.get("sentinel_values") or []) if str(x).strip()
-            }
+            raw_declared_codes = list(cr.get("sentinel_values") or []) + list(cr.get("missing_codes") or [])
+            zero_confirmed = bool(cr.get("documented_zero_code") is True or cr.get("confirm_zero_sentinel") is True)
+            extra_sentinels: set[str] = set()
+            zero_codes_declared: list[str] = []
+            for x in raw_declared_codes:
+                sx = _normalize_text_cell(str(x))[0]
+                if not sx:
+                    continue
+                is_z, _zu = _is_zero_like_token(sx)
+                if is_z:
+                    zero_codes_declared.append(sx)
+                    if zero_confirmed:
+                        extra_sentinels.add(sx)
+                        extra_sentinels.add(sx.casefold())
+                else:
+                    extra_sentinels.add(sx)
+                    extra_sentinels.add(sx.casefold())
+            if zero_codes_declared and not zero_confirmed and dst_h not in zero_warned_cols:
+                zero_warned_cols.add(dst_h)
+                table_warnings.append(
+                    f"[zero_sentinel_guard] {rel}.{dst_h} listed zero token(s) {sorted(set(zero_codes_declared))} "
+                    f"in sentinel_values/missing_codes without documented_zero_code=true; zero measurements preserved as valid."
+                )
             unit_conv = cr.get("unit_conversions") or {}
             target_unit = str(cr.get("target_unit") or "").strip()
             sig_digits = cr.get("significant_digits")
+            preserve_trailing = bool(cr.get("preserve_trailing_zeros", False))
+            preserve_bound = bool(cr.get("preserve_censored_bound", False))
             pmin = cr.get("physical_min")
             pmax = cr.get("physical_max")
             role = str(cr.get("role") or "")
@@ -975,7 +1239,7 @@ def _execute_table_cleaning(
                 "measurement": "numeric_metric",
             }.get(role, role)
             if not role and (
-                unit_conv or target_unit or sig_digits or pmin is not None or pmax is not None
+                unit_conv or cr.get("unit_column") or target_unit or sig_digits or pmin is not None or pmax is not None
             ):
                 role = "numeric_metric"
 
@@ -984,7 +1248,8 @@ def _execute_table_cleaning(
             )
             text, faults = _normalize_text_cell(raw_val) if norm_text else (raw_val, [])
             numeric = role == "numeric_metric"
-            markers = extra_sentinels if "sentinel_values" in cr or id_field else DEFAULT_TEXT_MARKERS
+            has_declared_sentinels = ("sentinel_values" in cr) or ("missing_codes" in cr)
+            markers = extra_sentinels if has_declared_sentinels or id_field else DEFAULT_TEXT_MARKERS
             if (
                 numeric
                 and cr.get("review_sentinel_candidates")
@@ -994,21 +1259,38 @@ def _execute_table_cleaning(
                 markers = set(markers)
                 for candidate in cr["review_sentinel_candidates"]:
                     possible = _number(candidate)
-                    if possible is not None and (
+                    if possible is not None and possible != 0 and (
                         (pmin is not None and possible < _number(pmin))
                         or (pmax is not None and possible > _number(pmax))
                     ):
                         markers.add(str(candidate).casefold())
-            info = _classify_cell(text, markers)
+            info = _classify_cell(text, markers, explicit_zero_confirmed=zero_confirmed)
             kind = info["kind"]
-            if id_field or role == "date" or not role:
+            if (
+                id_field
+                or role == "date"
+                or not role
+                or (not numeric and (_is_long_numeric_id(text) or _is_leading_zero_id(text)))
+            ):
+                is_z_txt, _ = _is_zero_like_token(text)
                 kind = (
                     "blank_missing"
                     if text == ""
-                    else ("invalid_sentinel" if text.casefold() in extra_sentinels else "text")
+                    else (
+                        "invalid_sentinel"
+                        if (text.casefold() in extra_sentinels or text in extra_sentinels)
+                        and (not is_z_txt or zero_confirmed)
+                        else "text"
+                    )
                 )
-            if numeric and info.get("decimal") is not None:
-                coded = any(_number(k) == info["decimal"] for k in markers if _number(k) is not None)
+            # Numeric-equality sentinel match applies ONLY to non-zero sentinels;
+            # zero sentinels require documented_zero_code=true AND exact token match (protects 0 mW / 0.00 mg/L).
+            if numeric and info.get("decimal") is not None and info["decimal"] != 0:
+                coded = any(
+                    _number(k) == info["decimal"]
+                    for k in markers
+                    if _number(k) is not None and _number(k) != 0
+                )
                 if coded:
                     kind = "invalid_sentinel"
 
@@ -1044,6 +1326,63 @@ def _execute_table_cleaning(
                     "Normalized display characters and spacing.",
                 )
             clean_row[dst_h] = text
+            unit_col = str(cr.get("unit_column") or "").strip()
+            paired = _normalize_text_cell(row[unit_col])[0] if unit_col else ""
+            rev_parsed = parse_reversible_measurement(text) if numeric else None
+            if (
+                numeric
+                and rev_parsed
+                and rev_parsed["comparator"]
+                and kind in {"below_LOD", "text"}
+            ):
+                comp = rev_parsed["comparator"]
+                tag = "below_LOD" if comp in {"<", "<=", "≤"} else "above_ULOQ"
+                key = dst_h + "_status"
+                if key in out_headers:
+                    raise ValueError(f"Companion column already present: {key}")
+                clean_row[dst_h] = ""
+                clean_row[key] = tag
+                status_cols_needed.add(key)
+                rt = roundtrip_convert_measurement(
+                    text,
+                    target_unit=target_unit,
+                    unit_conversions=unit_conv,
+                    unit_aliases=cr.get("unit_aliases") or {},
+                    paired_unit=paired,
+                )
+                if rt.get("ok"):
+                    conversion_audit.append(
+                        {
+                            "row_index": r_idx,
+                            "row_key": row_key_str,
+                            "column": dst_h,
+                            "state": tag,
+                            "raw_value": raw_val,
+                            "comparator": rt["comparator"],
+                            "notation": rt["notation"],
+                            "decimal_token": rt["decimal_token"],
+                            "from_unit": rt["from_unit"],
+                            "to_unit": rt["to_unit"],
+                            "factor": rt["factor"],
+                            "offset": rt["offset"],
+                            "converted_value": rt["rendered_value"],
+                            "rendered_with_unit": rt["rendered_with_unit"],
+                            "inverse_roundtrip_exact": rt["inverse_roundtrip_exact"],
+                        }
+                    )
+                    if preserve_bound:
+                        bcol = dst_h + "_bound"
+                        if bcol in out_headers:
+                            raise ValueError(f"Companion column already present: {bcol}")
+                        clean_row[bcol] = rt["rendered_with_unit"] if rt["to_unit"] else rt["rendered_value"]
+                        bound_cols_needed.add(bcol)
+                audit("tagged_missing_no_imputation", tag, "", f"Stored {tag} ({comp}) in {key} with reversible Decimal audit.")
+                if unit_col and target_unit and not cr.get("preserve_raw_unit_column"):
+                    if paired != target_unit and _same_scale_label(paired, cr):
+                        paired_unit_updates[rename_map.get(unit_col, unit_col)] = (
+                            target_unit, rule_id, unit_col
+                        )
+                continue
             if kind in {"blank_missing", "invalid_sentinel", "not_detected", "below_LOD"}:
                 tag = "missing_entry" if kind == "blank_missing" else kind
                 key = dst_h + "_status"
@@ -1053,17 +1392,15 @@ def _execute_table_cleaning(
                 clean_row[key] = tag
                 status_cols_needed.add(key)
                 audit("tagged_missing_no_imputation", tag, "", f"Stored {tag} in {key}.")
-                unit_col = str(cr.get("unit_column") or "").strip()
                 if numeric and unit_col and target_unit and not cr.get("preserve_raw_unit_column"):
-                    label = _normalize_text_cell(row[unit_col])[0]
-                    if label != target_unit and _same_scale_label(label, cr):
+                    if paired != target_unit and _same_scale_label(paired, cr):
                         paired_unit_updates[rename_map.get(unit_col, unit_col)] = (
                             target_unit, rule_id, unit_col
                         )
                 continue
             if (
                 numeric
-                and "sentinel_values" not in cr
+                and not has_declared_sentinels
                 and text in SENTINEL_TOKENS
                 and _number(text) is not None
             ):
@@ -1103,10 +1440,19 @@ def _execute_table_cleaning(
                 else:
                     non_empty_score += 1
                 continue
-            val = info["decimal"]
+            components = info.get("components")
+            if components:
+                # Never collapse ranges to midpoints or interpret a ± uncertainty as an endpoint.
+                if not numeric or not target_unit or not (info["unit"] or unit_col):
+                    clean_row[dst_h] = text
+                    non_empty_score += 1
+                    if numeric:
+                        qc(kind.upper(), kind, "compound_preserved", "Retained both components without assuming a unit.")
+                    continue
+                val = components[0]
+            else:
+                val = info["decimal"]
             inline = info["unit"]
-            unit_col = str(cr.get("unit_column") or "").strip()
-            paired = _normalize_text_cell(row[unit_col])[0] if unit_col else ""
             if inline and paired and _identified_unit(inline, cr) != _identified_unit(paired, cr):
                 qc(
                     f"UNIT_CONFLICT:{inline}|{paired}",
@@ -1127,7 +1473,7 @@ def _execute_table_cleaning(
                     "Confirm the measurement unit.",
                 )
                 continue
-            if val == 0 and not inline:
+            if val == 0 and not inline and not components and not preserve_trailing:
                 clean_row[dst_h] = "0"
             if u and _norm_unit_key(u) not in mapping:
                 qc(
@@ -1140,24 +1486,73 @@ def _execute_table_cleaning(
             factor, offset = mapping.get(_norm_unit_key(u), (Decimal(1), Decimal(0)))
             with localcontext() as ctx:
                 ctx.prec = max(
-                    50,
+                    60,
                     len(val.as_tuple().digits)
                     + len(factor.as_tuple().digits)
                     + len(offset.as_tuple().digits)
                     + abs(val.adjusted() + factor.adjusted() - offset.adjusted())
-                    + 3,
+                    + 8,
                 )
                 converted = val * factor + offset
-            fmt = _format_number(converted, sig_digits)
-            if not (
+                if components:
+                    other = components[1]
+                    ctx.prec = max(
+                        ctx.prec,
+                        len(other.as_tuple().digits)
+                        + len(factor.as_tuple().digits)
+                        + len(offset.as_tuple().digits)
+                        + abs(other.adjusted() + factor.adjusted() - offset.adjusted())
+                        + 8,
+                    )
+                    # Offsets apply to interval endpoints, NEVER to the spread of a ± uncertainty.
+                    converted_other = other * factor + (offset if kind == "interval" else Decimal(0))
+            fixed_p10 = _format_power10_preserving(val, factor, offset) if (preserve_trailing and not components) else ""
+            if components:
+                joiner = " ± " if kind == "uncertainty" else " – "
+                fmt = joiner.join(_format_number(v, sig_digits) for v in (converted, converted_other))
+            elif info.get("long_numeric_id") and factor == 1 and offset == 0 and not sig_digits:
+                fmt = text
+            elif fixed_p10 and not sig_digits:
+                fmt = fixed_p10
+            elif (
                 u
                 or sig_digits
-                or val == 0
+                or (val == 0 and not preserve_trailing)
                 or "sci_notation_x10_normalized" in info["faults"]
                 or "," in text
                 or "−" in text
             ):
+                fmt = _format_number(converted, sig_digits)
+            else:
                 fmt = text
+            inv_ok = _exact_inverse_verified(val, converted, factor, offset)
+            if (
+                not components
+                and (
+                    u
+                    or "sci_notation_x10_normalized" in info["faults"]
+                    or (rev_parsed and rev_parsed["notation"] in {"E", "caret", "superscript"})
+                )
+            ):
+                conversion_audit.append(
+                    {
+                        "row_index": r_idx,
+                        "row_key": row_key_str,
+                        "column": dst_h,
+                        "state": "ok",
+                        "raw_value": raw_val,
+                        "comparator": "",
+                        "notation": rev_parsed["notation"] if rev_parsed else "plain",
+                        "decimal_token": rev_parsed["decimal_token"] if rev_parsed else str(val),
+                        "from_unit": u,
+                        "to_unit": target_unit or u,
+                        "factor": str(factor),
+                        "offset": str(offset),
+                        "converted_value": fmt,
+                        "rendered_with_unit": f"{fmt} {target_unit or u}".strip(),
+                        "inverse_roundtrip_exact": inv_ok,
+                    }
+                )
             clean_row[dst_h] = fmt
             non_empty_score += 1
             if u and (
@@ -1168,7 +1563,7 @@ def _execute_table_cleaning(
                     f"unit_converted_x{factor}",
                     f"{prefix}:{u}->{target_unit}",
                     fmt,
-                    f"{u} → {target_unit}. Multiply by {factor}, then add {offset}.",
+                    f"{u} → {target_unit}. Multiply by {factor}, then add {offset} (inverse_exact={inv_ok}).",
                 )
             elif fmt != text:
                 audit(
@@ -1181,8 +1576,11 @@ def _execute_table_cleaning(
                 ud = rename_map.get(unit_col, unit_col)
                 if paired != target_unit:
                     paired_unit_updates[ud] = (target_unit, rule_id, unit_col)
+            if components:
+                qc(kind.upper(), kind, "compound_retained", "Both values retained. Only interval endpoints receive affine offsets.")
+            bound_high = converted_other if (components and kind == "interval") else converted
             if (pmin is not None and converted < _number(pmin)) or (
-                pmax is not None and converted > _number(pmax)
+                pmax is not None and bound_high > _number(pmax)
             ):
                 qc(
                     f"OUT_OF_BOUNDS[{pmin},{pmax}]",
@@ -1226,31 +1624,137 @@ def _execute_table_cleaning(
             {
                 "orig_row_index": r_idx,
                 "row_key_str": row_key_str,
+                "raw_row": dict(row),
                 "norm_pk": tuple(_norm_key_token(row.get(c, ""), extra_strip) for c in pk_cols_raw),
-                "exact_pk": tuple(row.get(c, "").strip() for c in pk_cols_raw),
+                "exact_pk": tuple(_normalize_text_cell(row.get(c, ""))[0] for c in pk_cols_raw),
                 "non_empty_score": non_empty_score,
                 "data": clean_row,
             }
         )
 
-    # Deduplication by primary key with explicit audit trail
+    # Order-independent deterministic duplicate-key resolution with per-field diffs, conflict ledger & record-map
     dedup_cfg = trule.get("dedup_policy") or {}
     dedup_enabled = bool(dedup_cfg.get("enabled", False)) and bool(pk_cols_raw)
-    keep_mode = str(dedup_cfg.get("keep") or "most_complete").lower()
+    keep_mode = str(dedup_cfg.get("mode") or dedup_cfg.get("keep") or "most_complete").lower()
     use_norm_key = bool(dedup_cfg.get("normalize_key", False))
     dedup_rule_id = str(dedup_cfg.get("rule_id") or "DEDUP-01")
+    extra_strip_global = str(dedup_cfg.get("strip_chars") or "")
+    key_rules = dedup_cfg.get("key_rules") if isinstance(dedup_cfg.get("key_rules"), dict) else {}
+    key_aliases_cfg = dedup_cfg.get("key_aliases") if isinstance(dedup_cfg.get("key_aliases"), dict) else {}
+    auth_col = str(dedup_cfg.get("authority_column") or dedup_cfg.get("field") or "").strip()
+    auth_order = [
+        _normalize_text_cell(str(v))[0]
+        for v in (dedup_cfg.get("authority_order") or dedup_cfg.get("order") or [])
+        if str(v).strip()
+    ]
+    has_key_mapping = bool(key_rules or key_aliases_cfg)
+
+    def _resolve_pk_token(col_name: str, raw_cell: str) -> str:
+        tok = _normalize_text_cell(raw_cell)[0]
+        col_alias = (
+            key_aliases_cfg.get(col_name)
+            if isinstance(key_aliases_cfg.get(col_name), dict)
+            else (
+                key_aliases_cfg
+                if len(pk_cols_raw) == 1 and all(isinstance(v, str) for v in key_aliases_cfg.values())
+                else {}
+            )
+        )
+        kr = key_rules.get(col_name) if isinstance(key_rules.get(col_name), dict) else {}
+        kr_aliases = kr.get("aliases") if isinstance(kr.get("aliases"), dict) else {}
+        merged_aliases = {**col_alias, **kr_aliases}
+        if tok in merged_aliases:
+            tok = _normalize_text_cell(str(merged_aliases[tok]))[0]
+        elif merged_aliases:
+            ci_map = {k.casefold(): v for k, v in merged_aliases.items()}
+            if tok.casefold() in ci_map:
+                tok = _normalize_text_cell(str(ci_map[tok.casefold()]))[0]
+        for sep in (kr.get("remove") or []):
+            tok = tok.replace(str(sep), "")
+        if use_norm_key and not _is_long_numeric_id(tok):
+            return _norm_key_token(tok, extra_strip_global)
+        return tok
+
+    pk_dst_set = {rename_map.get(c, c) for c in pk_cols_raw}
+    non_pk_out_cols = [h for h in out_headers if h not in pk_dst_set]
+
+    def _clean_obs_sig(item: dict[str, Any]) -> tuple[tuple[str, str, str, str], ...]:
+        d = item["data"]
+        return tuple(
+            (c, d.get(c, ""), d.get(f"{c}_status", ""), d.get(f"{c}_qc_flag", ""))
+            for c in non_pk_out_cols
+        )
+
+    def _canonical_content_sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
+        """Strictly order-independent tie-breaker based ONLY on record content (never row index)."""
+        d = item["data"]
+        pk_vals = tuple(d.get(rename_map.get(c, c), "") for c in pk_cols_raw)
+        is_alias_source = any(
+            _normalize_text_cell(item["raw_row"].get(c, ""))[0]
+            in (
+                key_aliases_cfg.get(c)
+                if isinstance(key_aliases_cfg.get(c), dict)
+                else (key_aliases_cfg if len(pk_cols_raw) == 1 else {})
+            )
+            for c in pk_cols_raw
+        )
+        clean_tuple = tuple((c, d.get(c, ""), d.get(f"{c}_status", "")) for c in out_headers)
+        raw_tuple = tuple((h, _normalize_text_cell(item["raw_row"].get(h, ""))[0]) for h in headers)
+        return (-item["non_empty_score"], 1 if is_alias_source else 0, pk_vals, clean_tuple, raw_tuple)
+
+    def _field_diffs_between(
+        loser: dict[str, Any], winner: dict[str, Any], mode_lbl: str, reason: str
+    ) -> list[dict[str, Any]]:
+        diffs: list[dict[str, Any]] = []
+        for h in headers:
+            dst_h = rename_map.get(h, h)
+            raw_l = loser["raw_row"].get(h, "")
+            raw_w = winner["raw_row"].get(h, "")
+            cln_l = loser["data"].get(dst_h, "")
+            cln_w = winner["data"].get(dst_h, "")
+            st_l = loser["data"].get(f"{dst_h}_status", "")
+            st_w = winner["data"].get(f"{dst_h}_status", "")
+            if raw_l == raw_w and cln_l == cln_w and st_l == st_w:
+                continue
+            diffs.append(
+                {
+                    "source_row": loser["orig_row_index"],
+                    "representative_row": winner["orig_row_index"],
+                    "column": dst_h,
+                    "raw_source": raw_l,
+                    "raw_representative": raw_w,
+                    "cleaned_source": cln_l if cln_l != "" else (f"NA ({st_l})" if st_l else ""),
+                    "cleaned_representative": cln_w if cln_w != "" else (f"NA ({st_w})" if st_w else ""),
+                    "rule": mode_lbl,
+                    "reason": reason,
+                }
+            )
+        return diffs
 
     final_rows: list[dict[str, str]] = []
     dedup_removed = 0
     retained = {}
     linked = {}
     conflicts = 0
+    dup_groups_total = 0
+    dup_equivalent = 0
+    dup_resolved = 0
+    unresolved_conflict_groups: list[dict[str, Any]] = []
+    field_diffs_all: list[dict[str, Any]] = []
+    representative_records: list[dict[str, Any]] = []
+
     if dedup_enabled:
-        groups: dict[tuple[str, ...], list[dict[str, Any]]] = collections.OrderedDict()
+        groups: dict[tuple[Any, ...], list[dict[str, Any]]] = collections.OrderedDict()
         for item in cleaned_candidates:
-            k = item["norm_pk"] if use_norm_key else item["exact_pk"]
-            if dedup_cfg.get("match_case_variants_with_identical_data") and not use_norm_key:
+            if has_key_mapping:
+                k: tuple[Any, ...] = tuple(
+                    _resolve_pk_token(c, item["raw_row"].get(c, "")) for c in pk_cols_raw
+                )
+            else:
+                k = item["norm_pk"] if use_norm_key else item["exact_pk"]
+            if dedup_cfg.get("match_case_variants_with_identical_data") and not use_norm_key and not has_key_mapping:
                 k = tuple(v.casefold() for v in k)
+            # Sentinel / empty PK guard: never collapse rows whose cleaned PK is blank or invalid_sentinel!
             if not all(k) or not all(item["data"].get(rename_map.get(c, c), "") for c in pk_cols_raw):
                 k = (None, item["orig_row_index"])
                 audit_rows.append(
@@ -1264,7 +1768,7 @@ def _execute_table_cleaning(
                         fault_type="incomplete_primary_key",
                         rule_id=dedup_rule_id,
                         action="retained_incomplete_key",
-                        rationale="Kept as a distinct record because part of its composite key is missing.",
+                        rationale="Kept as a distinct record because part of its primary key is blank or sentinel-tagged.",
                     )
                 )
             groups.setdefault(k, []).append(item)
@@ -1272,7 +1776,7 @@ def _execute_table_cleaning(
             if len(grp) == 1:
                 final_rows.append(grp[0]["data"])
                 continue
-            if dedup_cfg.get("match_case_variants_with_identical_data") and not use_norm_key:
+            if dedup_cfg.get("match_case_variants_with_identical_data") and not use_norm_key and not has_key_mapping:
                 excluded = {rename_map.get(c, c) for c in pk_cols_raw}
                 snapshots = {
                     tuple(sorted((col, v) for col, v in x["data"].items() if col not in excluded))
@@ -1281,10 +1785,9 @@ def _execute_table_cleaning(
                 if len(snapshots) > 1:
                     final_rows.extend(item["data"] for item in grp)
                     continue
-            if "keep" not in dedup_cfg:
-                compare = [
-                    col for col in out_headers if col not in {rename_map.get(c, c) for c in pk_cols_raw}
-                ]
+            dup_groups_total += 1
+            if "keep" not in dedup_cfg and "mode" not in dedup_cfg:
+                compare = [col for col in out_headers if col not in pk_dst_set]
                 differing = [
                     col
                     for col in compare
@@ -1297,6 +1800,16 @@ def _execute_table_cleaning(
                         differing.append(col)
                 if differing:
                     conflicts += 1
+                    unresolved_conflict_groups.append(
+                        {
+                            "group_key": " | ".join(str(x) for x in k),
+                            "rule_mode": "unspecified_hold",
+                            "reason": "conflicting_values_without_keep_policy",
+                            "conflicting_columns": differing,
+                            "member_row_indices": [x["orig_row_index"] for x in grp],
+                            "member_keys": [x["row_key_str"] for x in grp],
+                        }
+                    )
                     for item in grp:
                         final_rows.append(item["data"])
                         audit_rows.append(
@@ -1310,40 +1823,181 @@ def _execute_table_cleaning(
                                 fault_type="conflicting_values",
                                 rule_id=dedup_rule_id,
                                 action="retained_conflict",
-                                rationale="Different measurements share a key. Check the grouping or specify a keep policy.",
+                                rationale="Different measurements share a key. Check the grouping or specify a keep/mode policy.",
                             )
                         )
                     continue
-            if keep_mode == "first":
+            winner: dict[str, Any] | None = None
+            why = ""
+            resolved_rule = keep_mode
+            all_equiv = len({_clean_obs_sig(x) for x in grp}) == 1
+            conflicting_cols: list[str] = []
+
+            if all_equiv and keep_mode not in {"first", "last"}:
+                winner = min(grp, key=_canonical_content_sort_key)
+                why = "equivalent_after_declared_conversions"
+                resolved_rule = "equivalent"
+                dup_equivalent += 1
+            elif keep_mode == "first":
                 winner = grp[0]
+                why = "positional_first"
+                dup_resolved += 1
             elif keep_mode == "last":
                 winner = grp[-1]
+                why = "positional_last"
+                dup_resolved += 1
+            elif keep_mode == "authority":
+                if not auth_col or not auth_order:
+                    why = "authority_rule_incomplete"
+                else:
+                    auth_dst = rename_map.get(auth_col, auth_col)
+                    labels = [
+                        _normalize_text_cell(x["data"].get(auth_dst, x["raw_row"].get(auth_col, "")))[0]
+                        for x in grp
+                    ]
+                    order_map = {lbl: idx for idx, lbl in enumerate(auth_order)}
+                    if not all(lbl in order_map for lbl in labels):
+                        why = "authority_level_absent_from_dictionary"
+                        conflicting_cols = [auth_dst]
+                    else:
+                        best_rank = min(order_map[lbl] for lbl in labels)
+                        top_rows = [x for x, lbl in zip(grp, labels) if order_map[lbl] == best_rank]
+                        if len(top_rows) == 1:
+                            winner = top_rows[0]
+                            why = f"unique_authority:{auth_order[best_rank]}"
+                            dup_resolved += 1
+                        elif len({_clean_obs_sig(x) for x in top_rows}) == 1:
+                            winner = min(top_rows, key=_canonical_content_sort_key)
+                            why = f"equivalent_top_authority:{auth_order[best_rank]}"
+                            dup_resolved += 1
+                        else:
+                            why = f"authority_tied:{auth_order[best_rank]}"
+                            conflicting_cols = [
+                                c
+                                for c in non_pk_out_cols
+                                if len({(x["data"].get(c, ""), x["data"].get(f"{c}_status", "")) for x in top_rows}) > 1
+                            ]
+            elif keep_mode == "consistent_superset":
+                observed: dict[str, tuple[str, str]] = {}
+                for c in non_pk_out_cols:
+                    vals = {
+                        (x["data"].get(c, ""), x["data"].get(f"{c}_status", ""))
+                        for x in grp
+                        if x["data"].get(c, "") != "" or x["data"].get(f"{c}_status", "") not in {"", "missing_entry"}
+                    }
+                    if len(vals) > 1:
+                        conflicting_cols.append(c)
+                    elif len(vals) == 1:
+                        observed[c] = next(iter(vals))
+                if conflicting_cols:
+                    why = f"incompatible_observed_values:{','.join(conflicting_cols)}"
+                else:
+                    covers = [
+                        x
+                        for x in grp
+                        if all((x["data"].get(c, ""), x["data"].get(f"{c}_status", "")) == v for c, v in observed.items())
+                    ]
+                    if covers and len({_clean_obs_sig(x) for x in covers}) == 1:
+                        winner = min(covers, key=_canonical_content_sort_key)
+                        why = "unique_compatible_fuller_record"
+                        dup_resolved += 1
+                    else:
+                        why = "no_single_record_contains_all_observations"
+            elif keep_mode == "hold":
+                why = "contradictory_duplicate_held_for_review"
+                conflicting_cols = [
+                    c
+                    for c in non_pk_out_cols
+                    if len({(x["data"].get(c, ""), x["data"].get(f"{c}_status", "")) for x in grp}) > 1
+                ]
             else:
-                winner = max(grp, key=lambda x: (x["non_empty_score"], -x["orig_row_index"]))
+                # Default `most_complete` — strictly order-independent content tie-breaker
+                winner = min(grp, key=_canonical_content_sort_key)
+                why = "most_complete_canonical"
+                dup_resolved += 1
+
+            if winner is None:
+                conflicts += 1
+                qc_cols_needed.add("dedup_qc_flag")
+                unresolved_conflict_groups.append(
+                    {
+                        "group_key": " | ".join(str(x) for x in k),
+                        "rule_mode": keep_mode,
+                        "reason": why,
+                        "conflicting_columns": conflicting_cols,
+                        "member_row_indices": [x["orig_row_index"] for x in grp],
+                        "member_keys": [x["row_key_str"] for x in grp],
+                    }
+                )
+                table_warnings.append(
+                    f"[dedup_conflict] {rel} duplicate group {' | '.join(str(x) for x in k)!r} unresolved ({why}); "
+                    f"retained {len(grp)} rows flagged for review without fabricating a merged row."
+                )
+                for member in grp:
+                    existing_f = member["data"].get("dedup_qc_flag", "")
+                    member["data"]["dedup_qc_flag"] = " | ".join(
+                        filter(None, (existing_f, "UNRESOLVED_DUPLICATE_CONFLICT"))
+                    )
+                    final_rows.append(member["data"])
+                    audit_rows.append(
+                        dict(
+                            table=rel,
+                            row_index=member["orig_row_index"],
+                            row_key=member["row_key_str"],
+                            column="|".join(pk_cols_raw),
+                            raw_value=member["row_key_str"],
+                            cleaned_value="RETAINED_CONFLICT_FOR_REVIEW",
+                            fault_type="unresolved_duplicate_conflict",
+                            rule_id=dedup_rule_id,
+                            action="flagged_conflict_retained",
+                            rationale=f"Unresolved duplicate conflict ({why}) on PK {pk_cols_raw}; preserved member row without fabricating hybrid merge.",
+                        )
+                    )
+                continue
+
             final_rows.append(winner["data"])
+            grp_diffs: list[dict[str, Any]] = []
             for loser in grp:
                 if loser is winner:
                     continue
                 dedup_removed += 1
                 linked[loser["orig_row_index"]] = winner["orig_row_index"]
-                keys = {rename_map.get(c, c) for c in pk_cols_raw}
-                changed = [c for c in sorted((set(loser["data"]) | set(winner["data"])) - keys)
-                           if loser["data"].get(c, "") != winner["data"].get(c, "")]
-                is_exact = (not changed and rows[loser["orig_row_index"] - 1]
-                            == rows[winner["orig_row_index"] - 1])
+                diffs = _field_diffs_between(loser, winner, resolved_rule, why)
+                grp_diffs.extend(diffs)
+                field_diffs_all.extend(diffs)
+                keys = pk_dst_set
+                changed = [
+                    c
+                    for c in sorted((set(loser["data"]) | set(winner["data"])) - keys)
+                    if loser["data"].get(c, "") != winner["data"].get(c, "")
+                ]
+                is_exact = (
+                    not changed and rows[loser["orig_row_index"] - 1] == rows[winner["orig_row_index"] - 1]
+                )
                 for col in changed:
                     base = col
                     if col in status_cols_needed or col in qc_cols_needed:
-                        base = col.removesuffix("_status") if col in status_cols_needed else col.removesuffix("_qc_flag")
+                        base = (
+                            col.removesuffix("_status")
+                            if col in status_cols_needed
+                            else col.removesuffix("_qc_flag")
+                        )
                     original = headers[out_headers.index(base)] if base in out_headers else base
-                    audit_rows.append(dict(
-                        table=rel, row_index=loser["orig_row_index"], row_key=loser["row_key_str"],
-                        column=col, raw_value=rows[loser["orig_row_index"] - 1].get(original, ""),
-                        cleaned_value=winner["data"].get(col, ""), fault_type="different_values_same_key",
-                        rule_id=dedup_rule_id, action=f"field_reconciled_keep_{keep_mode}",
-                        rationale=f"Source field {original} in row {loser['orig_row_index']} replaced by "
-                                  f"the cleaned value from row {winner['orig_row_index']} under keep={keep_mode}."
-                    ))
+                    audit_rows.append(
+                        dict(
+                            table=rel,
+                            row_index=loser["orig_row_index"],
+                            row_key=loser["row_key_str"],
+                            column=col,
+                            raw_value=rows[loser["orig_row_index"] - 1].get(original, ""),
+                            cleaned_value=winner["data"].get(col, ""),
+                            fault_type="different_values_same_key",
+                            rule_id=dedup_rule_id,
+                            action=f"field_reconciled_keep_{keep_mode}",
+                            rationale=f"Source field {original} in row {loser['orig_row_index']} replaced by "
+                            f"the cleaned value from row {winner['orig_row_index']} under keep={keep_mode} ({why}).",
+                        )
+                    )
                 audit_rows.append(
                     {
                         "table": rel,
@@ -1352,17 +2006,31 @@ def _execute_table_cleaning(
                         "column": "|".join(pk_cols_raw),
                         "raw_value": loser["row_key_str"],
                         "cleaned_value": f"MERGED_INTO_ROW_{winner['orig_row_index']}",
-                        "fault_type": ("different_values_same_key" if changed else
-                                       "exact_duplicate" if is_exact else "near_duplicate_primary_key"),
+                        "fault_type": (
+                            "different_values_same_key"
+                            if changed
+                            else "exact_duplicate" if is_exact else "near_duplicate_primary_key"
+                        ),
                         "rule_id": dedup_rule_id,
                         "action": f"dedup_removed_keep_{keep_mode}",
-                        "rationale": f"Kept row {winner['orig_row_index']} (completeness={winner['non_empty_score']}) over row {loser['orig_row_index']} (completeness={loser['non_empty_score']}) on PK {pk_cols_raw}.",
+                        "rationale": f"Kept representative row {winner['orig_row_index']} (completeness={winner['non_empty_score']}, reason={why}) over row {loser['orig_row_index']} (completeness={loser['non_empty_score']}) on PK {pk_cols_raw}.",
                     }
                 )
+            representative_records.append(
+                {
+                    "group_key": " | ".join(str(x) for x in k),
+                    "representative_row": winner["orig_row_index"],
+                    "representative_key": winner["row_key_str"],
+                    "member_rows": [x["orig_row_index"] for x in grp],
+                    "rule": resolved_rule,
+                    "reason": why,
+                    "field_diffs_count": len(grp_diffs),
+                }
+            )
     else:
         final_rows = [item["data"] for item in cleaned_candidates]
 
-    # Assemble deterministic final column order (base columns + sorted status/qc companion columns)
+    # Assemble deterministic final column order (base columns + sorted status/bound/qc companion columns)
     # Keep canonical records in source order and map each discarded record to the retained row.
     kept = {id(r) for r in final_rows}
     final_rows = []
@@ -1385,7 +2053,7 @@ def _execute_table_cleaning(
     if len(rows) != len(record_map) or len(retained) + len(linked) != len(rows):
         raise ValueError("Row reconciliation failed")
     final_headers = list(out_headers)
-    for extra_col in sorted(status_cols_needed) + sorted(qc_cols_needed):
+    for extra_col in sorted(status_cols_needed) + sorted(bound_cols_needed) + sorted(qc_cols_needed):
         if extra_col not in final_headers:
             final_headers.append(extra_col)
     for fr in final_rows:
@@ -1409,6 +2077,7 @@ def _execute_table_cleaning(
         st_col = f"{h}_status"
         qc_col = f"{h}_qc_flag"
         valid_num = 0
+        compounds = collections.Counter()
         true_zero = 0
         missing_empty = 0
         sentinel_tagged = 0
@@ -1424,7 +2093,7 @@ def _execute_table_cleaning(
                 missing_empty += 1
                 if st == "invalid_sentinel":
                     sentinel_tagged += 1
-                elif st in {"not_detected", "below_LOD"}:
+                elif st in {"not_detected", "below_LOD", "above_ULOQ"}:
                     nd_lod_tagged += 1
             elif _number(v) is not None and not (
                 h in {rename_map.get(c, c) for c in pk_cols_raw}
@@ -1433,11 +2102,15 @@ def _execute_table_cleaning(
                 valid_num += 1
                 if _number(v) == 0:
                     true_zero += 1
+            elif qc:
+                compounds.update(qc.split(" | "))
         post_col_stats.append(
             {
                 "column": h,
                 "rows_cleaned": len(r_rows),
                 "valid_numeric_count": valid_num,
+                "interval_count": compounds["INTERVAL"],
+                "uncertainty_count": compounds["UNCERTAINTY"],
                 "true_zero_count": true_zero,
                 "empty_or_missing_count": missing_empty,
                 "invalid_sentinel_tagged": sentinel_tagged,
@@ -1474,6 +2147,23 @@ def _execute_table_cleaning(
         "columns_cleaned": r_headers,
         "file_faults_repaired": file_faults,
         "post_clean_column_stats": post_col_stats,
+        "duplicate_resolution": {
+            "mode": keep_mode if dedup_enabled else "disabled",
+            "duplicate_groups": dup_groups_total,
+            "equivalent_groups": dup_equivalent,
+            "resolved_groups": dup_resolved,
+            "unresolved_conflict_count": len(unresolved_conflict_groups),
+            "unresolved_conflict_groups": unresolved_conflict_groups,
+            "representative_records": representative_records,
+            "field_diffs": field_diffs_all,
+        },
+        "conversion_audit": {
+            "total_verified": sum(1 for x in conversion_audit if x.get("inverse_roundtrip_exact")),
+            "total_records": len(conversion_audit),
+            "all_inverse_exact": all(x.get("inverse_roundtrip_exact") for x in conversion_audit),
+            "entries": conversion_audit,
+        },
+        "table_warnings": table_warnings,
     }
 
 
@@ -1692,6 +2382,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             continue
         table_reports.append(trep)
         all_mappings.extend(trep.pop("record_map"))
+        for tw in trep.get("table_warnings") or []:
+            warnings.append(tw)
         processed_tables.add(rel)
 
         # A declared affine conversion can move a zero. Confirm the final values at CSV readback.
@@ -1763,6 +2455,9 @@ def cmd_build(args: argparse.Namespace) -> int:
     checks["report_table_reconciliation"] = "PASS" if reconcile_errors == 0 else "WARN"
     checks["no_raw_experiment_or_population_overclaim"] = "PASS" if not overclaims else "WARN"
     checks["unreadable_quarantine_honesty"] = "PASS" if not missing_unr else "WARN"
+    checks["zero_sentinel_guard"] = "PASS" if not any("[zero_sentinel_guard]" in w for w in warnings) else "WARN"
+    all_conv_exact = all((t.get("conversion_audit") or {}).get("all_inverse_exact", True) for t in table_reports)
+    checks["conversion_roundtrip_verified"] = "PASS" if all_conv_exact else "WARN"
 
     # Write machine-readable rules, cell-level audit log, quality summary, and reproduce_clean.py
     cid_str = str(case_obj.get("case_id", spec.get("case_id", "UNKNOWN_CASE")))
@@ -1811,6 +2506,13 @@ def cmd_build(args: argparse.Namespace) -> int:
         "total_dedup_removed": sum(t["dedup_removed"] for t in table_reports),
         "total_rows_cleaned": sum(t["rows_cleaned"] for t in table_reports),
         "audit_actions_logged": len(audit_rows),
+        "unresolved_conflict_groups_count": sum(
+            (t.get("duplicate_resolution") or {}).get("unresolved_conflict_count", 0)
+            for t in table_reports
+        ),
+        "conversion_roundtrip_verified": sum(
+            (t.get("conversion_audit") or {}).get("total_verified", 0) for t in table_reports
+        ),
         "fault_counts": fault_counts,
         "imputation_performed": False,
         "rejected_imputation_policies": imputation_violations,
@@ -1934,12 +2636,14 @@ def cmd_build(args: argparse.Namespace) -> int:
         )
         if "cleaning-audit-log.json" not in artifacts:
             artifacts.append("cleaning-audit-log.json")
-    if "cleaned_table.csv" in req_files and len(table_reports) == 1:
+    if len(table_reports) == 1:
         src_c = output_dir / table_reports[0]["cleaned_rel"]
         if src_c.is_file():
-            (output_dir / "cleaned_table.csv").write_bytes(src_c.read_bytes())
-            if "cleaned_table.csv" not in artifacts:
-                artifacts.append("cleaned_table.csv")
+            for alias_nm in ("cleaned_table.csv", "cleaned.csv"):
+                if alias_nm in req_files:
+                    (output_dir / alias_nm).write_bytes(src_c.read_bytes())
+                    if alias_nm not in artifacts:
+                        artifacts.append(alias_nm)
     if isinstance(spec.get("file_map"), dict):
         for dst_rel, src_rel in spec["file_map"].items():
             if not isinstance(dst_rel, str) or not isinstance(src_rel, str):
@@ -2123,7 +2827,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Clean scientific tables and reconcile cell-level changes (v4.0.0)."
+        description="Clean scientific tables and reconcile cell-level changes (v6.0.0)."
     )
     sub = p.add_subparsers(dest="cmd", required=True)
     p_init = sub.add_parser(

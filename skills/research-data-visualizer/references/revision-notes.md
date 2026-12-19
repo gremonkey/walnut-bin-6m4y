@@ -1,5 +1,13 @@
 # 本地修订说明
 
+## 6.0.0
+
+- 完整保留 `v4.0.0` 全部核心功能（`paired` 前后测图、ISO 日期真实间距轴、双因子实测零与 >36 组合缺口追踪、WCAG 逐格对比度 `_cell_ink`、`correlation-cells.csv`、中英双语图注与 `figure-descriptions.md`、`plot_repro.py` 确定性重算），并融合以下关键升级：
+  - **字形边界防裁剪与边缘像素审计（`layout_audit`）**：新增 CJK 感知标题/副标题/坐标轴自动换行、动态画布扩展及渲染后 300-DPI PNG 边缘零着墨/文本碰撞/SVG `viewBox` 审计，写入 `validation.json`、`data-provenance-audit.json` 与 `figure_data_summary.csv`。
+  - **显式误差账本与 `point_summary` 图型**：新增 `_resolve_error_mode`（兼容 `error_bar`/`error_mode` 别名）与 `_compute_error_summary`（SD/SE/Student-t 95% CI/IQR 端点账本 `error_bar_ledger`，安全标记 `n=1` 与 `zero_dispersion`），并新增非零基线 `point_summary` 图型。
+  - **SQLite 数值分组等价与相关矩阵配对账本**：`_resolve_group_order` 兼容 `"1"` ↔ `"1.0"` 等 SQLite REAL/INT 等价标签；`_profile_rows` 自动识别低基数整数分组码（如 UCI Wine `class`/`cultivar`）；`heatmap_corr` 新增 `pairwise_n_ledger`（区分 `insufficient_n` 与 `constant_variable`）并消除 Matplotlib `cmap.set_bad` 弃用告警。
+- 精简 `SKILL.md` 至 ~61 行，降低高负荷可视化任务上下文开销。
+
 ## 4.0.0
 
 - 修复 `validation.json` 未显式写入 `passed` 导致任意软告警在 `core_guardrails` 中被误判为 `partial` 与 `verify_delivery.py` 失败的缺陷；软告警留存 `warnings[]`，仅在零图件成功渲染、缺失必交件或契约校验失败时标记 `partial`。

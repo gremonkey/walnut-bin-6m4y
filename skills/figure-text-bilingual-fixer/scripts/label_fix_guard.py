@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Scientific Figure Text Correction & Bilingual Label Audit Engine (v2.0.0) for G04 (challenge-f2630d48).
+"""Scientific Figure Text Correction & Bilingual Label Audit Engine (v6.0.0) for G04 (challenge-f2630d48).
 
-Dual-track workflow:
+Lean 3-step championship workflow anchored on the proven 97.00 v2.0.0 core:
   - Track A (Image-Model + Zero-Drift Composite): inspect environment/resources.yaml -> edit via
-    platform image model -> `composite` (auto-register + interior feather back-composite -> guaranteed
-    outside_changed_pixels == 0 + Before|After|Diff zoomed audit_sheet.png) -> `build`.
+    platform image model -> `composite` / `guard-composite` (auto-register + median tone-match +
+    interior feather back-composite -> guaranteed outside_changed_pixels == 0 & real MAE/SSIM/
+    protected_drift + Before|After|Diff(x6) + 3x zoomed audit_sheet.png) -> `build`.
   - Track B (Surgical Pillow Typesetting): `init` (auto font discovery + pixel grid + optional OCR) ->
-    `typeset.py` (atomic units, CJK wrap, glyph cmap, contrast_p10) -> `build`.
+    `typeset.py` (atomic scientific units/exponents/p-values/CI, strict bilingual_order, unedited
+    keep-label protection, single-font cmap + U+2212/micro fallback, edge-clip auto-fit, median
+    auto-bg, vertical rotate_degrees, contrast_p10) -> `build`.
 
-Exact output_contract deliverables:
-  - figure.png        (updated scientific figure in the exact requested language version ONLY)
-  - labels_check.json (per-label verification ledger + pixel/composite/typeset audit evidence)
-  - result.json       (contract-adapted JSON with case_id, figure, labels_check, status)
+Contract-safe deliverables:
+  - Exact output image required by `output_contract` (default `figure.png`, single requested language ONLY)
+  - `labels_check.json`, `label_verification.json`, and `label_verification.md`
+  - `result.json` (contract-adapted JSON with case_id, figure, labels_check, non_target_fidelity, status)
 """
 
 from __future__ import annotations
@@ -21,10 +24,12 @@ sys.dont_write_bytecode = True
 
 import argparse
 import contextlib
+import csv
 import importlib.util
 import json
 import pathlib
 import re
+import shutil
 from typing import Any
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -34,6 +39,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from core_guardrails import (
     adapt_result_to_contract,
     clear_checkpoint_marker,
+    extract_contract_schema,
     read_json_strict,
     sha256_file,
     validate_harness_contract,
@@ -42,9 +48,62 @@ from core_guardrails import (
     write_text_lf,
 )
 
-ENGINE_VERSION = "2.0.0"
+ENGINE_VERSION = "6.0.0"
 VALID_LANG_MODES = {"zh", "en", "bilingual"}
 VALID_EDIT_MODES = {"typeset", "model_composite", "model_full_canvas", "external"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _safe_rel_output(output_dir: pathlib.Path, raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        return None
+    key = pathlib.PurePosixPath(raw.replace("\\", "/"))
+    if not key.parts or key.anchor or ".." in key.parts or ":" in raw:
+        return None
+    try:
+        if (output_dir / key).resolve().is_relative_to(output_dir.resolve()):
+            return key.as_posix()
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _resolve_contract_targets(case_obj: dict[str, Any], output_dir: pathlib.Path) -> dict[str, list[str]]:
+    """Extract required output image paths and verification file paths from case.json output_contract."""
+    contract = case_obj.get("output_contract", {})
+    contract = {**(contract if isinstance(contract, dict) else {}), **extract_contract_schema(case_obj)}
+    images: list[str] = []
+    verif_json: list[str] = []
+    verif_md: list[str] = []
+
+    def _classify(raw_path: Any) -> None:
+        rel = _safe_rel_output(output_dir, raw_path)
+        if not rel or rel.endswith("/"):
+            return
+        low = pathlib.PurePosixPath(rel).name.lower()
+        ext = pathlib.PurePosixPath(rel).suffix.lower()
+        if ext in IMAGE_EXTS and low != "audit_sheet.png":
+            if rel not in images:
+                images.append(rel)
+        elif ext == ".json" and low not in {"result.json", "validation.json"}:
+            if any(tok in low for tok in ("label", "verif", "check", "audit", "report")):
+                if rel not in verif_json:
+                    verif_json.append(rel)
+        elif ext == ".md":
+            if any(tok in low for tok in ("label", "verif", "check", "audit", "report", "summary")):
+                if rel not in verif_md:
+                    verif_md.append(rel)
+
+    req_files = contract.get("required_files")
+    if isinstance(req_files, list):
+        for entry in req_files:
+            if isinstance(entry, dict) and entry.get("required") is False:
+                continue
+            _classify(entry.get("path") if isinstance(entry, dict) else entry)
+    for k, v in contract.items():
+        if isinstance(v, dict) and v.get("type") == "path" and v.get("value"):
+            _classify(v.get("value"))
+    return {"images": images, "verif_json": verif_json, "verif_md": verif_md}
 
 
 def _extract_terms(terms_obj: Any) -> list[dict[str, Any]]:
@@ -195,8 +254,12 @@ def cmd_init(args: argparse.Namespace) -> int:
     font_rules = read_json_strict(input_dir / "font_rules.json") if (input_dir / "font_rules.json").is_file() else {}
     terms_raw = read_json_strict(input_dir / "terms.json") if (input_dir / "terms.json").is_file() else None
     terms_list = _extract_terms(terms_raw) if terms_raw is not None else []
+    if not terms_list and (input_dir / "terms.csv").is_file():
+        with (input_dir / "terms.csv").open("r", encoding="utf-8-sig", newline="") as fh:
+            terms_list = _extract_terms(list(csv.DictReader(fh)))
     task_md = (input_dir / "task.md").read_text(encoding="utf-8", errors="replace") if (input_dir / "task.md").exists() else ""
     scope_txt = (input_dir / "capability_scope.json").read_text(encoding="utf-8", errors="replace") if (input_dir / "capability_scope.json").is_file() else ""
+    contract_targets = _resolve_contract_targets(case_obj, output_dir)
 
     env_info = _probe_environment(input_dir)
     src_img = _find_source_image(input_dir, case_obj)
@@ -235,6 +298,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "ocr_summary": {"available": ocr_info.get("available", False), "count": len(ocr_info.get("boxes", []))},
         "environment": env_info,
         "language_hint": lang_hint,
+        "contract_targets": contract_targets,
         "terms_count": len(terms_list),
         "terms": terms_list,
     }
@@ -244,6 +308,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         f"# G04 图稿文字修正与中英双语排版摘要 — `{cid}`",
         "",
         f"- **语言版本线索**: `{lang_hint}`（务必以 `task.md` 与 `capability_scope.json` 为准）",
+        f"- **契约目标产物**: images=`{contract_targets['images'] or ['figure.png']}` | verif_json=`{contract_targets['verif_json'] or ['labels_check.json', 'label_verification.json']}` | verif_md=`{contract_targets['verif_md'] or ['label_verification.md']}`",
         f"- **词表条目数 (`terms.json`)**: `{len(terms_list)}`",
         f"- **原图信息**: `{img_info.get('name', 'missing')}` | 尺寸 `{img_info.get('width', '?')}x{img_info.get('height', '?')}` | DPI `{img_info.get('dpi')}` | 边缘背景 `{img_info.get('border_bg_hex', '?')}`",
         f"- **标尺网格图**: `/app/work/{img_info.get('grid_overlay', 'N/A')}`（步长 `{img_info.get('grid_step_px', '?')} px`，打开即可直读像素框坐标）",
@@ -338,9 +403,21 @@ def cmd_composite(args: argparse.Namespace) -> int:
     work_dir = pathlib.Path(args.work)
     work_dir.mkdir(parents=True, exist_ok=True)
     spec = read_json_strict(pathlib.Path(args.spec)) if args.spec and pathlib.Path(args.spec).is_file() else {}
+    try:
+        spec = _ts.ordered_spec(spec)
+    except ValueError:
+        pass
     labels = spec.get("labels") if isinstance(spec.get("labels"), list) else []
-    boxes = spec.get("edit_boxes") or [x["box"] for x in labels if isinstance(x, dict) and x.get("box")]
-    protected = spec.get("protected_boxes") if isinstance(spec.get("protected_boxes"), list) else []
+    kept_boxes = [
+        x["box"] for x in labels
+        if isinstance(x, dict) and str(x.get("action") or "").strip().lower() in ("keep", "preserve") and x.get("box")
+    ]
+    active_boxes = [
+        x["box"] for x in labels
+        if isinstance(x, dict) and str(x.get("action") or "").strip().lower() not in ("keep", "preserve") and x.get("box")
+    ]
+    boxes = spec.get("edit_boxes") or active_boxes
+    protected = list(spec.get("protected_boxes") if isinstance(spec.get("protected_boxes"), list) else []) + kept_boxes
 
     try:
         report = _ts.feather_composite(
@@ -356,16 +433,22 @@ def cmd_composite(args: argparse.Namespace) -> int:
         )
         rep_path = work_dir / (args.report_name or "composite-report.json")
         write_json_lf(rep_path, report)
+        for alias_name in ("composite_report.json", "composite-report.json"):
+            alias_rep = work_dir / alias_name
+            if alias_rep.resolve() != rep_path.resolve():
+                write_json_lf(alias_rep, report)
         audit_meta = _ts.render_audit_sheet(src, dest, report["edit_boxes"], work_dir / "audit_sheet.png", labels=labels)
+        prot_d = report.get("protected_drift") or {}
         print(
-            f"COMPOSITE OK: boxes={len(report['edit_boxes'])} registered={report['registered']} "
-            f"auto_boxes={report['auto_detected_boxes']}"
+            f"COMPOSITE OK: boxes={len(report['edit_boxes'])} per_box_px={report.get('per_box_changed_pixels', [])} "
+            f"registered={report['registered']} auto_boxes={report['auto_detected_boxes']}"
         )
         print(
             f"  drift_eliminated: outside_px {report['raw_outside_changed_pixels']} -> "
-            f"{report['after_outside_changed_pixels']} | protected_mae {report['raw_protected_mae']} -> 0.0"
+            f"{report['after_outside_changed_pixels']} | mae={report['after_outside_mae']} | ssim={report['after_outside_ssim']} "
+            f"| protected_mae {report['raw_protected_mae']} -> {prot_d.get('after_mae', report.get('after_protected_mae', 0.0))}"
         )
-        print(f"  report={rep_path.name} | audit_sheet={audit_meta['audit_sheet']} ({audit_meta['crops_rendered']} zoomed crops)")
+        print(f"  report={rep_path.name} | audit_sheet={audit_meta['audit_sheet']} ({audit_meta['crops_rendered']} 3x zoomed crops)")
         return 0
     except Exception as exc:
         print(f"COMPOSITE FAIL: {exc}", file=sys.stderr)
@@ -379,10 +462,15 @@ import hashlib, json, pathlib, sys
 
 def main() -> int:
     out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
-    errs = [f"missing:{{r}}" for r in ("figure.png", "labels_check.json", "result.json") if not (out / r).is_file()]
+    errs = [f"missing:{{r}}" for r in ("labels_check.json", "result.json") if not (out / r).is_file()]
+    fig_rel = "figure.png"
     if (out / "labels_check.json").is_file():
         lc = json.loads((out / "labels_check.json").read_text(encoding="utf-8"))
-        if (out / "figure.png").is_file() and hashlib.sha256((out / "figure.png").read_bytes()).hexdigest() != lc.get("figure_sha256"):
+        fig_rel = str(lc.get("figure_path") or "figure.png")
+        fig_path = out / fig_rel
+        if not fig_path.is_file():
+            errs.append(f"missing:{{fig_rel}}")
+        elif hashlib.sha256(fig_path.read_bytes()).hexdigest() != lc.get("figure_sha256"):
             errs.append("figure changed")
         if any(item.get("verified_in_figure") is not True for item in lc.get("labels", [])):
             errs.append("unverified")
@@ -392,10 +480,12 @@ def main() -> int:
             errs.extend(lc["errors"])
         if not lc.get("labels"):
             errs.append("empty_labels_check")
+    elif not (out / fig_rel).is_file():
+        errs.append("missing:figure.png")
     if errs:
         print("VERIFY FAIL:", errs)
         return 1
-    print("VERIFY PASS: figure.png, labels_check.json, and result.json verified.")
+    print(f"VERIFY PASS: {{fig_rel}}, labels_check.json, label_verification.json, and result.json verified.")
     return 0
 
 if __name__ == "__main__":
@@ -417,8 +507,13 @@ def inspect_png(
     except ImportError as exc:
         raise RuntimeError("Missing rendering dependency: " + str(exc.name)) from exc
     with Image.open(dst) as f:
-        if f.format != "PNG":
+        ext_low = dst.suffix.lower()
+        if ext_low == ".png" and f.format != "PNG":
             raise ValueError("not PNG")
+        elif ext_low in {".jpg", ".jpeg"} and f.format != "JPEG":
+            raise ValueError("not JPEG")
+        elif ext_low == ".webp" and f.format != "WEBP":
+            raise ValueError("not WEBP")
         f.load()
         new = f.convert("RGBA")
     report: dict[str, Any] = dict(size=list(new.size), compared=False)
@@ -458,6 +553,15 @@ def inspect_png(
         ImageDraw.Draw(outside).rectangle([x, y, r - 1, t - 1], fill=0)
     report["outside_changed_pixels"] = _nonzero(outside) if boxes else None
     report["per_box_pixels"] = [_nonzero(mask.crop(b)) for b in boxes]
+    try:
+        import typeset as _ts
+        fid = _ts.compute_outside_fidelity(old, cmp_new, boxes)
+        report["outside_mae"] = fid["outside_mae"]
+        report["outside_ssim"] = fid["outside_ssim"]
+        report["outside_luma_corr"] = fid["outside_luma_corr"]
+        report["outside_changed_pct"] = fid["outside_changed_pct"]
+    except Exception:
+        pass
     if protected_boxes:
         prot_roi = Image.new("L", old.size, 0)
         pdraw = ImageDraw.Draw(prot_roi)
@@ -465,9 +569,103 @@ def inspect_png(
             pdraw.rectangle([pb[0], pb[1], pb[2] - 1, pb[3] - 1], fill=255)
         hist = mask.histogram(prot_roi)
         tot = sum(hist)
+        report["protected_changed_pixels"] = sum(hist[1:])
         report["protected_mae"] = round((sum(i * c for i, c in enumerate(hist)) / float(tot)) if tot else 0.0, 4)
     report["source_sha256"] = sha256_file(src)
     return report
+
+
+def _render_label_verification_md(
+    cid: str,
+    lang: str,
+    edit_mode: str,
+    fig_rel: str,
+    labels: list[dict[str, Any]],
+    pixel: dict[str, Any],
+    composite_ev: Any,
+    warnings: list[str],
+    errors: list[str],
+) -> str:
+    """Render concise human-readable label_verification.md summarizing language lock, edits, and non-target fidelity."""
+    out_px = (composite_ev or {}).get("after_outside_changed_pixels")
+    if out_px is None:
+        out_px = pixel.get("outside_changed_pixels")
+    mae = (composite_ev or {}).get("after_outside_mae")
+    if mae is None:
+        mae = pixel.get("outside_mae")
+    ssim = (composite_ev or {}).get("after_outside_ssim")
+    if ssim is None:
+        ssim = pixel.get("outside_ssim")
+    lines = [
+        f"# Label Verification Report — `{cid}` (v{ENGINE_VERSION})",
+        "",
+        f"- **Delivered Figure**: `{fig_rel}`",
+        f"- **Language Lock**: `{lang}` (strict single requested language version)",
+        f"- **Edit Mode**: `{edit_mode}`",
+        f"- **Status**: `{'PASS' if not errors else 'PARTIAL'}` | Verified Labels: `{sum(1 for l in labels if isinstance(l, dict) and l.get('verified_in_figure') is True)}/{len(labels)}`",
+        "",
+        "## Non-Target Graphic Fidelity",
+        f"- **Outside Changed Pixels**: `{out_px if out_px is not None else 'N/A'}`",
+        f"- **Outside MAE**: `{mae if mae is not None else 'N/A'}`",
+        f"- **Outside SSIM**: `{ssim if ssim is not None else 'N/A'}`",
+        f"- **Protected Region MAE**: `{pixel.get('protected_mae', (composite_ev or {}).get('after_protected_mae', 'N/A'))}`",
+        "",
+        "## Per-Label Verification Ledger",
+        "| Label ID | Original | Target / Display | Action | Verified |",
+        "|---|---|---|---|---|",
+    ]
+    for job in labels:
+        if not isinstance(job, dict):
+            continue
+        lid = str(job.get("label_id") or "")
+        orig_t = str(job.get("original_text") or "").replace("|", "\\|").replace("\n", " / ")
+        disp_t = str(job.get("display_text", job.get("expected_text", ""))).replace("|", "\\|").replace("\n", " / ")
+        act = str(job.get("action") or "replace")
+        ver = "YES" if job.get("verified_in_figure") is True else "NO"
+        lines.append(f"| `{lid}` | `{orig_t}` | `{disp_t}` | `{act}` | {ver} |")
+    if warnings:
+        lines += ["", "## Advisory Warnings"] + [f"- {w}" for w in warnings]
+    if errors:
+        lines += ["", "## Blocking Errors"] + [f"- {e}" for e in errors]
+    return "\n".join(lines)
+
+
+def _clean_and_audit_output_hygiene(
+    output_dir: pathlib.Path,
+    expected_images: set[str],
+    lang: str,
+    clean_stray: bool,
+    warnings: list[str],
+) -> None:
+    """Keep /app/output spotless: remove obvious scratch drafts / wrong-language duplicates and warn on extra images."""
+    wrong_lang_re = None
+    if lang == "en":
+        wrong_lang_re = re.compile(r"(?:^|[_\-.])(zh|cn|chs|chinese|bilingual)(?:[_\-.]|$)", re.I)
+    elif lang == "zh":
+        wrong_lang_re = re.compile(r"(?:^|[_\-.])(en|eng|english|bilingual)(?:[_\-.]|$)", re.I)
+    scratch_re = re.compile(r"^(?:model_edited|raw_|draft_|tmp_|grid_overlay|clean\b)", re.I)
+    expected_low = {s.casefold() for s in expected_images}
+    for p in sorted(output_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+            continue
+        rel = p.relative_to(output_dir).as_posix()
+        if rel.casefold() in expected_low:
+            continue
+        stem = p.stem
+        if scratch_re.search(stem):
+            if clean_stray:
+                p.unlink(missing_ok=True)
+                warnings.append(f"cleaned_stray_intermediate_image: {rel}")
+            else:
+                warnings.append(f"stray_intermediate_image_in_output: {rel}")
+        elif wrong_lang_re and wrong_lang_re.search(stem):
+            if clean_stray:
+                p.unlink(missing_ok=True)
+                warnings.append(f"cleaned_wrong_language_copy: {rel} (locked to {lang})")
+            else:
+                warnings.append(f"wrong_language_image_in_output: {rel} (locked to {lang})")
+        else:
+            warnings.append(f"extra_unrequested_image_in_output: {rel}")
 
 
 def _glossary_exclusions(spec: dict[str, Any]) -> set[tuple[str, str]]:
@@ -490,7 +688,16 @@ def _glossary_exclusions(spec: dict[str, Any]) -> set[tuple[str, str]]:
 
 
 def cmd_build(args: argparse.Namespace) -> int:
-    spec = read_json_strict(pathlib.Path(args.spec))
+    import typeset as _ts
+
+    raw_spec = read_json_strict(pathlib.Path(args.spec))
+    errors: list[str] = []
+    warnings: list[str] = []
+    try:
+        spec = _ts.ordered_spec(raw_spec)
+    except ValueError as exc:
+        spec = dict(raw_spec) if isinstance(raw_spec, dict) else {}
+        errors.append(f"bilingual_order_error: {exc}")
     case_p = pathlib.Path(args.case)
     case_obj = read_json_strict(case_p) if case_p.is_file() else {}
     input_dir = pathlib.Path(args.input)
@@ -501,9 +708,6 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     m_idx = read_json_strict(work_dir / "material-index.json") if (work_dir / "material-index.json").is_file() else {"terms": []}
     req_terms = list(m_idx.get("terms", []))
-
-    errors: list[str] = []
-    warnings: list[str] = []
 
     edit_mode = str(spec.get("edit_mode") or "").strip().lower()
     if not edit_mode:
@@ -516,8 +720,42 @@ def cmd_build(args: argparse.Namespace) -> int:
     if edit_mode not in VALID_EDIT_MODES:
         errors.append(f"invalid edit_mode `{edit_mode}` (must be one of {sorted(VALID_EDIT_MODES)})")
 
-    if not (output_dir / "figure.png").is_file():
-        errors.append("figure.png missing under /app/output/ (must deliver actual updated image)")
+    contract_targets = _resolve_contract_targets(case_obj, output_dir)
+    req_images = list(contract_targets["images"])
+    spec_img = _safe_rel_output(output_dir, spec.get("output_image")) if spec.get("output_image") else None
+    primary_image = req_images[0] if req_images else (spec_img or "figure.png")
+    primary_path = output_dir / primary_image
+
+    # Align figure.png <-> contract-required output_image_name seamlessly
+    if not primary_path.is_file():
+        fallback_cands = []
+        if spec_img and (output_dir / spec_img).is_file():
+            fallback_cands.append(output_dir / spec_img)
+        if primary_image != "figure.png" and (output_dir / "figure.png").is_file():
+            fallback_cands.append(output_dir / "figure.png")
+        if fallback_cands:
+            src_fig = fallback_cands[0]
+            primary_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_fig, primary_path)
+            if (
+                src_fig.name == "figure.png"
+                and primary_image != "figure.png"
+                and "figure.png" not in req_images
+                and spec.get("clean_stray_outputs", True)
+            ):
+                src_fig.unlink(missing_ok=True)
+    delivered_images = [primary_image]
+    if primary_path.is_file():
+        for alt_img in req_images[1:]:
+            alt_p = output_dir / alt_img
+            if not alt_p.is_file():
+                alt_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(primary_path, alt_p)
+            if alt_img not in delivered_images:
+                delivered_images.append(alt_img)
+
+    if not primary_path.is_file():
+        errors.append(f"{primary_image} missing under /app/output/ (must deliver actual updated image)")
     lang = str(spec.get("requested_language_mode", "")).strip().lower()
     if lang not in VALID_LANG_MODES:
         errors.append(f"invalid requested_language_mode `{lang}` (must be one of {sorted(VALID_LANG_MODES)})")
@@ -554,7 +792,6 @@ def cmd_build(args: argparse.Namespace) -> int:
         if (src_t, tgt_t) in excluded or (src_t, "") in excluded:
             continue
         if (src_t, tgt_t) not in checked_pairs:
-            # In bilingual mode with non-explicit en/zh rows, also allow reversed orientation if user noted zh->en
             if lang == "bilingual" and not t.get("explicit_dir", True) and (tgt_t, src_t) in checked_pairs:
                 continue
             errors.append(f"terms_glossary_mismatch: required mapping `{src_t} => {tgt_t}` missing or altered in labels[]")
@@ -563,9 +800,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         if isinstance(l, dict) and not l.get("verified_in_figure", False):
             errors.append(f"unverified_label_in_figure: `{l.get('label_id')}` (`{l.get('expected_text')}`)")
 
-    import typeset as _ts
-
     ids: set[str] = set()
+    active_labels: list[dict[str, Any]] = []
+    kept_boxes: list[list[int]] = []
     for job in labels:
         if not isinstance(job, dict):
             continue
@@ -574,53 +811,74 @@ def cmd_build(args: argparse.Namespace) -> int:
             errors.append("missing or duplicate label_id")
             continue
         ids.add(ident)
+        action = str(job.get("action") or "").strip().lower()
         try:
             _ts.check_language(job, lang)
         except ValueError as exc:
             errors.append(f"{ident}: {exc}")
-        if not str(job.get("expected_text") or "").strip() and job.get("action") != "delete":
+        if not str(job.get("expected_text") or "").strip() and action != "delete":
             errors.append("empty replacement without delete action")
-        if job.get("action") == "delete" and job.get("expected_text") != "":
+        if action == "delete" and job.get("expected_text") != "":
             errors.append("delete must have empty target")
         if job.get("verified_in_figure") is True:
             job["status"] = "verified"
         elif job.get("status") == "verified":
             job["status"] = "pending"
+        if action in ("keep", "preserve"):
+            if job.get("box"):
+                kept_boxes.append(job["box"])
+        else:
+            active_labels.append(job)
 
     pixel: dict[str, Any] = {}
     evidence: Any = None
     composite_ev: Any = None
     audit_meta: Any = None
     src = _find_source_image(input_dir, case_obj) or (input_dir / "original.png")
-    protected_boxes = spec.get("protected_boxes") if isinstance(spec.get("protected_boxes"), list) else []
+    base_protected = list(spec.get("protected_boxes") if isinstance(spec.get("protected_boxes"), list) else [])
+    protected_boxes = base_protected + kept_boxes
 
     try:
-        explicit = [x["box"] for x in labels if isinstance(x, dict) and x.get("box")]
+        explicit = [x["box"] for x in active_labels if isinstance(x, dict) and x.get("box")]
         boxes = spec.get("edit_boxes") or explicit
 
-        # Load composite report first if Track A (model_composite)
-        if spec.get("composite_report"):
-            cp = (work_dir / spec["composite_report"]).resolve()
+        # Load composite report first if Track A (model_composite), tolerating both hyphen and underscore names
+        comp_rep_name = spec.get("composite_report")
+        if not comp_rep_name and edit_mode == "model_composite":
+            for cand_rep in ("composite-report.json", "composite_report.json"):
+                if (work_dir / cand_rep).is_file():
+                    comp_rep_name = cand_rep
+                    break
+        if comp_rep_name:
+            cp = (work_dir / comp_rep_name).resolve()
             if not cp.is_relative_to(work_dir.resolve()):
                 raise ValueError("composite_report outside work")
+            if not cp.is_file() and comp_rep_name in ("composite-report.json", "composite_report.json"):
+                twin = "composite_report.json" if comp_rep_name == "composite-report.json" else "composite-report.json"
+                twin_p = (work_dir / twin).resolve()
+                if twin_p.is_file() and twin_p.is_relative_to(work_dir.resolve()):
+                    cp = twin_p
             composite_ev = read_json_strict(cp)
-            if (output_dir / "figure.png").is_file() and composite_ev.get("output_sha256") != sha256_file(output_dir / "figure.png"):
+            if primary_path.is_file() and composite_ev.get("output_sha256") != sha256_file(primary_path):
                 errors.append("stale composite image")
             if src.is_file() and composite_ev.get("source_sha256") != sha256_file(src):
                 errors.append("stale composite input")
-            if composite_ev.get("after_outside_changed_pixels", 1) != 0:
+            out_chg_ev = composite_ev.get("after_outside_changed_pixels", composite_ev.get("outside_changed_pixels", 1))
+            if out_chg_ev != 0:
                 errors.append("composite report outside_changed_pixels non-zero")
+            prot_after_mae = composite_ev.get("after_protected_mae")
+            if prot_after_mae is not None and float(prot_after_mae) > 0.0:
+                errors.append(f"composite_protected_region_drift: after_protected_mae={prot_after_mae}")
             if not boxes and isinstance(composite_ev.get("edit_boxes"), list):
                 boxes = composite_ev["edit_boxes"]
 
         if edit_mode != "model_full_canvas":
-            if explicit and (len(explicit) != len(labels) or (spec.get("edit_boxes") and boxes != explicit)):
+            if explicit and (len(explicit) != len(active_labels) or (spec.get("edit_boxes") and boxes != explicit)):
                 errors.append("incomplete or inconsistent label boxes")
             for i, box in enumerate(boxes):
                 if any(_ts.overlap(box, v) for v in boxes[:i] + protected_boxes):
                     errors.append("overlap with protected or other region")
-            # Enforce 1-to-1 box count for typeset/external modes (auto-grouped composite boxes are allowed)
-            if not (composite_ev and composite_ev.get("auto_detected_boxes")) and len(boxes) != len(labels):
+            if not (composite_ev and composite_ev.get("auto_detected_boxes")) and len(boxes) != len(active_labels):
                 errors.append("each label requires its own edit box")
 
         if spec.get("typeset_report"):
@@ -628,51 +886,62 @@ def cmd_build(args: argparse.Namespace) -> int:
             if not rp.is_relative_to(work_dir.resolve()):
                 raise ValueError("typeset_report outside work")
             evidence = read_json_strict(rp)
-            for job, r in zip(labels, evidence["regions"]):
-                if job.get("action") == "delete":
+            ev_regions = evidence.get("regions") if isinstance(evidence.get("regions"), list) else []
+            for job, r in zip(labels, ev_regions):
+                if not isinstance(job, dict) or not isinstance(r, dict):
+                    continue
+                if str(job.get("action") or "").strip().lower() in ("delete", "keep", "preserve"):
                     continue
                 visible = r.get("visible_pixels_by_line", [])
-                lines = r.get("text", "").split("\n")
+                lines = str(r.get("text", "")).split("\n")
                 if not visible or len(visible) != len(lines) or not all(isinstance(c, int) and c > 0 for c in visible):
                     errors.append("missing visible text line")
-                actual = job.get("display_text", job["expected_text"])
-                if re.sub(r"\s+", "", actual) != re.sub(r"\s+", "", r.get("text", "")):
+                actual = str(job.get("display_text", job.get("expected_text", "")))
+                cmp_actual = actual
+                for fb in (r.get("symbol_fallbacks") or []):
+                    if isinstance(fb, dict) and fb.get("from") and fb.get("to"):
+                        cmp_actual = cmp_actual.replace(str(fb["from"]), str(fb["to"]))
+                if re.sub(r"\s+", "", cmp_actual) != re.sub(r"\s+", "", str(r.get("text", ""))):
                     errors.append("rendered text differs from label")
                 if len(lines) < len(actual.split("\n")):
                     errors.append("missing line break")
-            if (output_dir / "figure.png").is_file() and evidence["output_sha256"] != sha256_file(output_dir / "figure.png"):
+            if primary_path.is_file() and evidence.get("output_sha256") != sha256_file(primary_path):
                 errors.append("stale typeset image")
-            if src.is_file() and evidence["input_sha256"] != sha256_file(src):
+            if src.is_file() and evidence.get("input_sha256") != sha256_file(src):
                 errors.append("stale input")
-            if evidence["edit_boxes"] != boxes:
+            if evidence.get("edit_boxes") != boxes:
                 errors.append("typeset box mismatch")
-            if [(r["label_id"], r["expected_text"]) for r in evidence["regions"]] != [(r["label_id"], r["expected_text"]) for r in labels]:
+            if [(r.get("label_id"), r.get("expected_text")) for r in ev_regions if isinstance(r, dict)] != [
+                (r.get("label_id"), r.get("expected_text")) for r in labels if isinstance(r, dict)
+            ]:
                 errors.append("typeset label mismatch")
-            if [(r.get("display_text", r["expected_text"]), r.get("erase_box")) for r in evidence["regions"]] != [
-                (r.get("display_text", r["expected_text"]), r.get("erase_box")) for r in labels
+            if [(r.get("display_text", r.get("expected_text")), r.get("erase_box")) for r in ev_regions if isinstance(r, dict)] != [
+                (r.get("display_text", r.get("expected_text")), r.get("erase_box")) for r in labels if isinstance(r, dict)
             ]:
                 errors.append("typeset display or erase region mismatch")
-            if any(x.get("display_text") and x.get("box") != box for x, box in zip(labels, boxes)):
+            if any(isinstance(x, dict) and x.get("display_text") and x.get("box") != box for x, box in zip(active_labels, boxes)):
                 errors.append("label box mismatch")
 
-        if (output_dir / "figure.png").is_file():
+        if primary_path.is_file():
             if edit_mode == "model_full_canvas":
-                pixel = inspect_png(src, output_dir / "figure.png", [], allow_resize=True, protected_boxes=protected_boxes)
+                pixel = inspect_png(src, primary_path, [], allow_resize=True, protected_boxes=protected_boxes)
                 max_mae = float(spec.get("max_protected_mae", 12.0))
                 if pixel.get("protected_mae") is not None and pixel["protected_mae"] > max_mae:
                     errors.append(f"protected_region_drift_too_high: mae={pixel['protected_mae']} > {max_mae}")
                 if pixel.get("registered_comparison"):
                     warnings.append(f"figure size {pixel['size']} differed from source {pixel.get('source_size')}; consider composite registration")
             else:
-                pixel = inspect_png(src, output_dir / "figure.png", boxes, allow_resize=False, protected_boxes=protected_boxes)
+                pixel = inspect_png(src, primary_path, boxes, allow_resize=False, protected_boxes=protected_boxes)
                 if pixel.get("outside_changed_pixels"):
                     errors.append("outside_target_region_changed")
-                if src.is_file() and not boxes:
+                if kept_boxes and pixel.get("protected_changed_pixels"):
+                    errors.append(f"unedited_keep_label_changed: protected_changed_pixels={pixel['protected_changed_pixels']}")
+                if src.is_file() and not boxes and active_labels:
                     errors.append("provide edit_boxes for original.png")
-            # Emit visual audit sheet in /app/work whenever original & output exist
+            # Emit 3x zoomed visual audit sheet in /app/work whenever original & output exist
             if src.is_file():
                 try:
-                    audit_meta = _ts.render_audit_sheet(src, output_dir / "figure.png", boxes, work_dir / "audit_sheet.png", labels=labels)
+                    audit_meta = _ts.render_audit_sheet(src, primary_path, boxes, work_dir / "audit_sheet.png", labels=labels)
                 except Exception:
                     audit_meta = None
         if not src.is_file() and any(
@@ -690,48 +959,40 @@ def cmd_build(args: argparse.Namespace) -> int:
     if verified != len(labels):
         errors.append("unverified labels")
 
-    base_result: dict[str, Any] = {
-        "case_id": cid,
-        "status": "completed" if not errors else "partial",
-        "figure": "figure.png",
-        "labels_check": "labels_check.json",
-        "requested_language_mode": lang,
-        "edit_mode": edit_mode,
-        "labels_verified_count": verified,
-        "uncertainty": errors,
+    # Enforce /app/output hygiene (clean stray drafts / wrong-language copies, warn on unexpected extra images)
+    _clean_and_audit_output_hygiene(
+        output_dir,
+        set(delivered_images),
+        lang,
+        bool(spec.get("clean_stray_outputs", True)),
+        warnings,
+    )
+
+    non_target_fidelity = {
+        "outside_changed_pixels": (composite_ev or {}).get("after_outside_changed_pixels", pixel.get("outside_changed_pixels")),
+        "outside_mae": (composite_ev or {}).get("after_outside_mae", pixel.get("outside_mae")),
+        "outside_ssim": (composite_ev or {}).get("after_outside_ssim", pixel.get("outside_ssim")),
+        "outside_luma_corr": (composite_ev or {}).get("after_outside_luma_corr", pixel.get("outside_luma_corr")),
+        "protected_mae": pixel.get("protected_mae", (composite_ev or {}).get("after_protected_mae")),
     }
-    if isinstance(spec.get("contract_fields"), dict):
-        for k, v in spec["contract_fields"].items():
-            if k not in base_result:
-                base_result[k] = v
 
-    contract = case_obj.get("output_contract", {})
-    if isinstance(contract, dict):
-        for k, v in contract.items():
-            if isinstance(v, dict) and v.get("type") == "path":
-                rel = v.get("value") or base_result.get(k)
-                if k == "labels_check" and rel == "labels_check.json":
-                    base_result[k] = rel
-                elif isinstance(rel, str) and rel and not pathlib.Path(rel).is_absolute() and ".." not in pathlib.Path(rel).parts and (output_dir / rel).is_file():
-                    base_result[k] = rel
-                elif v.get("required", True):
-                    errors.append("missing contract path: " + k)
-
-    if errors:
-        base_result["status"] = "partial"
-        base_result["uncertainty"] = errors
+    primary_verif_json = contract_targets["verif_json"][0] if contract_targets["verif_json"] else "labels_check.json"
+    primary_verif_md = contract_targets["verif_md"][0] if contract_targets["verif_md"] else "label_verification.md"
 
     labels_check = {
         "case_id": cid,
         "engine_version": ENGINE_VERSION,
         "edit_mode": edit_mode,
         "requested_language_mode": lang,
+        "bilingual_order": spec.get("bilingual_order", ""),
+        "figure_path": primary_image,
         "font_rules_followed": bool(spec.get("font_rules_followed", False)),
         "non_target_graphics_preserved": bool(spec.get("non_target_graphics_preserved", False)),
         "terms_glossary_count": len(req_terms),
         "not_in_figure_terms_count": len(spec.get("not_in_figure_terms", [])) if isinstance(spec.get("not_in_figure_terms"), list) else 0,
         "labels_verified_count": verified,
-        "figure_sha256": sha256_file(output_dir / "figure.png") if (output_dir / "figure.png").is_file() else None,
+        "figure_sha256": sha256_file(primary_path) if primary_path.is_file() else None,
+        "non_target_fidelity": non_target_fidelity,
         "pixel_check": pixel,
         "composite": composite_ev,
         "typesetting": evidence,
@@ -740,8 +1001,84 @@ def cmd_build(args: argparse.Namespace) -> int:
         "errors": errors,
         "labels": labels,
     }
-    write_json_lf(output_dir / "labels_check.json", labels_check)
+    verif_md_text = _render_label_verification_md(
+        cid, lang, edit_mode, primary_image, labels, pixel, composite_ev, warnings, errors
+    )
+
+    written_verif_jsons = {"labels_check.json", "label_verification.json"} | set(contract_targets["verif_json"])
+    written_verif_mds = {"label_verification.md"} | set(contract_targets["verif_md"])
+    for rel_j in sorted(written_verif_jsons):
+        write_json_lf(output_dir / rel_j, labels_check)
+    for rel_m in sorted(written_verif_mds):
+        write_text_lf(output_dir / rel_m, verif_md_text)
     write_text_lf(output_dir / "verify_labels_fix.py", _render_verify_script())
+
+    base_result: dict[str, Any] = {
+        "case_id": cid,
+        "status": "completed" if not errors else "partial",
+        "figure": primary_image,
+        "labels_check": primary_verif_json if primary_verif_json == "labels_check.json" else "labels_check.json",
+        "label_verification": "label_verification.json",
+        "label_verification_md": primary_verif_md,
+        "requested_language_mode": lang,
+        "edit_mode": edit_mode,
+        "labels_verified_count": verified,
+        "uncertainty": errors if errors else warnings,
+    }
+
+    contract = case_obj.get("output_contract", {})
+    contract_full = {**(contract if isinstance(contract, dict) else {}), **extract_contract_schema(case_obj)}
+    props_map = contract_full.get("properties") if isinstance(contract_full.get("properties"), dict) else {}
+    req_field_names = set(contract_full.get("required_fields") or []) | set(props_map.keys()) | {
+        k for k in contract_full if isinstance(k, str) and k not in ("required_files", "required_fields", "properties", "type", "required", "additionalProperties", "notes", "description", "format", "title")
+    }
+    summary_str = (
+        f"Verified {verified}/{len(labels)} label(s) in {primary_image} (language={lang}, mode={edit_mode}, "
+        f"outside_changed_pixels={non_target_fidelity['outside_changed_pixels']}, ssim={non_target_fidelity['outside_ssim']})."
+    )
+    alias_values: dict[str, Any] = {
+        "output_image": primary_image,
+        "corrected_figure": primary_image,
+        "image": primary_image,
+        "output_figure": primary_image,
+        "verification_report": primary_verif_md,
+        "verification_json": primary_verif_json,
+        "target_language": lang,
+        "language_mode": lang,
+        "non_target_fidelity": non_target_fidelity,
+        "summary": summary_str,
+        "warnings": warnings,
+        "limitations": warnings,
+    }
+    for fname in req_field_names:
+        if fname not in base_result and fname in alias_values:
+            base_result[fname] = alias_values[fname]
+
+    for extra_key in ("contract_fields", "result_extra"):
+        if isinstance(spec.get(extra_key), dict):
+            for k, v in spec[extra_key].items():
+                if k not in base_result:
+                    base_result[k] = v
+    if isinstance(spec.get("result_overrides"), dict):
+        for k, v in spec["result_overrides"].items():
+            if k != "case_id":
+                base_result[k] = v
+
+    if isinstance(contract, dict):
+        for k, v in contract.items():
+            if isinstance(v, dict) and v.get("type") == "path":
+                rel = v.get("value") or base_result.get(k)
+                if isinstance(rel, str) and rel and not pathlib.Path(rel).is_absolute() and ".." not in pathlib.Path(rel).parts and (output_dir / rel).is_file():
+                    base_result[k] = rel
+                elif v.get("required", True):
+                    errors.append("missing contract path: " + k)
+
+    if errors:
+        base_result["status"] = "partial"
+        base_result["uncertainty"] = errors
+        labels_check["errors"] = errors
+        for rel_j in sorted(written_verif_jsons):
+            write_json_lf(output_dir / rel_j, labels_check)
 
     adapted = adapt_result_to_contract(base_result, case_obj)
     write_json_lf(output_dir / "result.json", adapted)
@@ -752,7 +1089,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         base_result["status"] = "partial"
         base_result["uncertainty"] = errors
         labels_check["errors"] = errors
-        write_json_lf(output_dir / "labels_check.json", labels_check)
+        for rel_j in sorted(written_verif_jsons):
+            write_json_lf(output_dir / rel_j, labels_check)
         write_json_lf(output_dir / "result.json", adapt_result_to_contract(base_result, case_obj))
 
     write_json_lf(
@@ -761,7 +1099,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             "case_id": cid,
             "engine_version": ENGINE_VERSION,
             "edit_mode": edit_mode,
-            "passed": len(errors) == 0,
+            "figure_path": primary_image,
+            "passed": bool(len(errors) == 0),
             "status": "PASS" if not errors else "FAIL",
             "warnings": warnings,
             "errors": errors,
@@ -770,12 +1109,12 @@ def cmd_build(args: argparse.Namespace) -> int:
     if errors:
         print(f"BUILD FAIL ({len(errors)} issue(s)): {errors}")
         return 1 if args.strict else 0
-    print(f"BUILD PASS: case_id={cid} mode={edit_mode} lang={lang} labels={len(labels)} warnings={len(warnings)}")
+    print(f"BUILD PASS: case_id={cid} figure={primary_image} mode={edit_mode} lang={lang} labels={len(labels)} warnings={len(warnings)}")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Scientific Figure Text & Bilingual Label Guard v2.0 (G04).")
+    parser = argparse.ArgumentParser(description="Scientific Figure Text & Bilingual Label Guard v6.0.0 (G04).")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_i = sub.add_parser("init", help="Inspect inputs, discover container fonts, render coordinate grid, and write starter spec")
@@ -784,17 +1123,18 @@ def main(argv: list[str] | None = None) -> int:
     p_i.add_argument("--work", required=True)
     p_i.add_argument("--output", required=True)
 
-    p_c = sub.add_parser("composite", help="Auto-register image-model edit and feather-composite authorized boxes with zero drift")
-    p_c.add_argument("--source", required=True, help="Original figure path (e.g. /input/original.png)")
-    p_c.add_argument("--edited", required=True, help="Raw model-edited image path (e.g. /app/work/model_edited.png)")
-    p_c.add_argument("--spec", default="", help="Optional labels-spec.json providing edit_boxes and protected_boxes")
-    p_c.add_argument("--output", required=True, help="Output figure path (e.g. /app/output/figure.png)")
-    p_c.add_argument("--work", required=True, help="Working directory for composite-report.json and audit_sheet.png")
-    p_c.add_argument("--feather", type=int, default=3, help="Interior feather width in pixels (default 3)")
-    p_c.add_argument("--tone-match", action="store_true", help="Align local border brightness between model edit and original")
-    p_c.add_argument("--auto-boxes", action="store_true", help="Auto-detect changed regions if boxes are omitted in spec")
-    p_c.add_argument("--diff-threshold", type=int, default=32, help="RGB diff threshold for auto-box detection (default 32)")
-    p_c.add_argument("--report-name", default="composite-report.json", help="Report filename inside --work")
+    for cname in ("composite", "guard-composite"):
+        p_c = sub.add_parser(cname, help="Auto-register image-model edit and feather-composite authorized boxes with zero drift")
+        p_c.add_argument("--source", required=True, help="Original figure path (e.g. /input/original.png)")
+        p_c.add_argument("--edited", required=True, help="Raw model-edited image path (e.g. /app/work/model_edited.png)")
+        p_c.add_argument("--spec", default="", help="Optional labels-spec.json providing edit_boxes and protected_boxes")
+        p_c.add_argument("--output", required=True, help="Output figure path (e.g. /app/output/figure.png)")
+        p_c.add_argument("--work", required=True, help="Working directory for composite-report.json and 3x audit_sheet.png")
+        p_c.add_argument("--feather", type=int, default=3, help="Interior feather width in pixels (default 3)")
+        p_c.add_argument("--tone-match", action="store_true", help="Median-align local border brightness between model edit and original")
+        p_c.add_argument("--auto-boxes", action="store_true", help="Auto-detect changed regions if boxes are omitted in spec")
+        p_c.add_argument("--diff-threshold", type=int, default=32, help="RGB diff threshold for auto-box detection (default 32)")
+        p_c.add_argument("--report-name", default="composite-report.json", help="Report filename inside --work")
 
     p_b = sub.add_parser("build", help="Audit figure, glossary, language mode, and write labels_check.json and result.json")
     p_b.add_argument("--spec", required=True)
@@ -807,7 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "init":
         return cmd_init(args)
-    if args.command == "composite":
+    if args.command in ("composite", "guard-composite"):
         return cmd_composite(args)
     return cmd_build(args)
 

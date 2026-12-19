@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native academic slides. Specialist module: adapter, v5.0.0."""
+"""Native academic slides. Specialist module: adapter, v6.0.0."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ import native_deck as native
 import evidence
 import adapter as specialist
 
-ENGINE_VERSION = "5.0.0"
+ENGINE_VERSION = "6.0.0"
 DEFAULT_PPTX_NAME = "academic-presentation.pptx"
 
 
@@ -1379,10 +1379,13 @@ def cmd_build(args: argparse.Namespace) -> int:
     if spec.get("template_rel"):
         tpl_path = input_dir / spec["template_rel"]
         if not skip_preview and try_import_pymupdf() is not None and _find_soffice() is not None:
-            layout_pairs = specialist.target_layout_pairs(tpl_path, spec, input_dir)
-            edge_probe = geometry.probe_template_edge_bands(
-                tpl_path, layout_pairs, _try_render_previews, work_dir=work_dir
-            )
+            try:
+                layout_pairs = specialist.target_layout_pairs(tpl_path, spec, input_dir)
+                edge_probe = geometry.probe_template_edge_bands(
+                    tpl_path, layout_pairs, _try_render_previews, work_dir=work_dir
+                )
+            except Exception as exc:
+                edge_probe = geometry.xml_fallback_edge_probe(tpl_path, reason=f"probe_dispatch_error:{type(exc).__name__}")
             if not edge_probe.get("available") and edge_probe.get("reason"):
                 warnings.append(f"edge_band_probe xml fallback: {edge_probe['reason']}")
         else:
@@ -1595,9 +1598,18 @@ def cmd_build(args: argparse.Namespace) -> int:
         warnings.append(f"pdf_geometry:{gw}")
     if quality.get("pdf_text_check") == "unavailable":
         warnings.append("Inspect PDF text visually. Install PyMuPDF for text matching.")
+    pdf_for_fonts = (
+        (output_dir / preview_info["pdf_file"])
+        if (preview_info.get("pdf_rendered") and preview_info.get("pdf_file"))
+        else None
+    )
+    font_sub_audit = native.audit_font_substitution(pptx_path, pdf_for_fonts)
+    for fw in font_sub_audit.get("warnings") or []:
+        warnings.append(fw)
     quality["edge_band_probe"] = edge_probe
     quality["edge_text_verification"] = edge_verification
     quality["micro_refit"] = micro_refit_report
+    quality["font_substitution_audit"] = font_sub_audit
     write_json_lf(output_dir / "page-audit.json", quality)
     # Export slide-plan-table.csv
     cbuf = io.StringIO()
@@ -1766,6 +1778,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "edge_text_verification": edge_verification,
             "micro_refit": micro_refit_report,
             "contrast_adaptations": [c for d in diffs for c in (d.get("contrast_adaptations") or [])],
+            "font_substitution_audit": font_sub_audit,
             "pdf_geometry_summary": quality.get("pdf_geometry_summary", {"available": False, "pages_audited": 0}),
             "pages": [
                 dict(

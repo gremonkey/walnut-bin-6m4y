@@ -1,4 +1,4 @@
-# Figure Series Style Unifier (`figure-series-style-unifier` v4.1.1)
+# Figure Series Style Unifier (`figure-series-style-unifier` v6.0.0)
 
 面向 **G01 科研绘图·系列图的素材与风格统一** 的轻量双脚本引擎（`scripts/series_style_engine.py` + `scripts/core_guardrails.py`），在一个简洁闭环内统一支持 **Path A 矢量重排**、**Path B 锁定配置新图编排** 与 **Path C 缺失必选图生图请求与无摩擦回填**，并支持增量 `inherit-config` 沿用。
 

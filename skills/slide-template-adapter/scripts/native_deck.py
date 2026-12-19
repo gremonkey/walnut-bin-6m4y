@@ -355,7 +355,13 @@ def add_chart(slide, area, root, cfg):
 
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION, XL_LABEL_POSITION
+            from pptx.enum.chart import (
+                XL_AXIS_CROSSES,
+                XL_CHART_TYPE,
+                XL_LABEL_POSITION,
+                XL_LEGEND_POSITION,
+                XL_TICK_LABEL_POSITION,
+            )
             from pptx.util import Pt
     except ImportError as exc:
         raise RuntimeError("Install the required package for this operation: " + str(exc.name)) from exc
@@ -373,16 +379,37 @@ def add_chart(slide, area, root, cfg):
     if ch.has_legend:
         ch.legend.position = XL_LEGEND_POSITION.BOTTOM
         ch.legend.include_in_layout = False
+    is_bar_like = typ in (XL_CHART_TYPE.COLUMN_CLUSTERED, XL_CHART_TYPE.BAR_CLUSTERED)
+    all_vals = [v for series in rows["values"].values() for v in series]
+    lo_val = min(all_vals) if all_vals else 0.0
+    hi_val = max(all_vals) if all_vals else 0.0
+    if is_bar_like:
+        for ser in ch.series:
+            try:
+                ser.invert_if_negative = False
+            except Exception:
+                pass
     ch.category_axis.tick_labels.font.size = Pt(14)
+    try:
+        ch.category_axis.tick_label_position = XL_TICK_LABEL_POSITION.LOW
+    except Exception:
+        pass
     ch.value_axis.tick_labels.font.size = Pt(12)
+    try:
+        ch.value_axis.crosses = XL_AXIS_CROSSES.AUTOMATIC
+    except Exception:
+        pass
     if cfg.get("axis_format"):
         ch.value_axis.tick_labels.number_format = cfg["axis_format"]
     if cfg.get("axis_title"):
         ch.value_axis.has_title = True
         ch.value_axis.axis_title.text_frame.text = cfg["axis_title"]
         ch.value_axis.axis_title.text_frame.paragraphs[0].font.size = Pt(13)
-    if min(v for series in rows["values"].values() for v in series) >= 0 and cfg.get("kind") != "line":
-        ch.value_axis.minimum_scale = 0
+    if is_bar_like:
+        if lo_val >= 0:
+            ch.value_axis.minimum_scale = 0
+        elif hi_val <= 0:
+            ch.value_axis.maximum_scale = 0 if lo_val < 0 else 1
     if cfg.get("labels", True):
         plot = ch.plots[0]
         plot.has_data_labels = True
@@ -391,9 +418,10 @@ def add_chart(slide, area, root, cfg):
         if cfg.get("kind") != "line":
             plot.data_labels.position = XL_LABEL_POSITION.OUTSIDE_END
     if cfg.get("kind", "column") == "column" and cfg.get("labels", True):
-        peak = max(x for col in rows["values"].values() for x in col)
-        if peak > 0:
-            ch.value_axis.maximum_scale = math.ceil(peak * 1.22) if peak >= 5 else peak * 1.22
+        if hi_val > 0:
+            ch.value_axis.maximum_scale = math.ceil(hi_val * 1.22) if hi_val >= 5 else hi_val * 1.22
+        if lo_val < 0:
+            ch.value_axis.minimum_scale = math.floor(lo_val * 1.22) if abs(lo_val) >= 5 else lo_val * 1.22
     return gf
 
 
@@ -970,5 +998,108 @@ def summarize_pdf_geometry(pages):
         "clipped_text_pages": [p["page"] for p in audited if p["pdf_geometry"].get("clipped_body_text_count", 0) > 0],
         "clipped_image_pages": [p["page"] for p in audited if p["pdf_geometry"].get("clipped_image_count", 0) > 0],
         "dense_overflow_pages": [p["page"] for p in audited if p["pdf_geometry"].get("dense_overflow")],
+    }
+
+
+def audit_font_substitution(pptx_path, pdf_path=None):
+    """Advisory, non-blocking audit comparing PPTX declared font families against PDF embedded/installed fonts."""
+    import pathlib
+    import shutil
+    import subprocess
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    declared = set()
+    try:
+        with zipfile.ZipFile(str(pptx_path), "r") as zf:
+            for name in zf.namelist():
+                if not name.endswith(".xml"):
+                    continue
+                if not (
+                    name.startswith("ppt/slides/")
+                    or name.startswith("ppt/theme/")
+                    or name.startswith("ppt/slideMasters/")
+                    or name.startswith("ppt/slideLayouts/")
+                ):
+                    continue
+                try:
+                    root = ET.fromstring(zf.read(name))
+                except Exception:
+                    continue
+                for el in root.iter():
+                    tag = el.tag.split("}")[-1]
+                    if tag in ("latin", "ea", "cs"):
+                        tf = (el.get("typeface") or "").strip()
+                        if tf and not tf.startswith("+"):
+                            declared.add(tf)
+    except Exception:
+        pass
+
+    pdf_fonts = set()
+    if pdf_path and pathlib.Path(pdf_path).is_file():
+        pm = _load_pymupdf()
+        if pm is not None:
+            try:
+                with pm.open(str(pdf_path)) as doc:
+                    for pg in doc:
+                        for f in pg.get_fonts() or []:
+                            fname = str(f[3] if len(f) > 3 else "").strip()
+                            if "+" in fname:
+                                fname = fname.split("+", 1)[1]
+                            base = fname.split("-")[0].split(",")[0].strip()
+                            if base:
+                                pdf_fonts.add(base)
+            except Exception:
+                pass
+
+    installed = set()
+    fc = shutil.which("fc-list")
+    if fc:
+        try:
+            proc = subprocess.run(
+                [fc, ":", "family"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    for fam in line.split(","):
+                        fam = fam.strip()
+                        if fam:
+                            installed.add(fam.lower())
+        except Exception:
+            pass
+
+    def _norm(name):
+        return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", name.lower())
+
+    pdf_norms = {_norm(x) for x in pdf_fonts}
+    inst_norms = {_norm(x) for x in installed}
+    suspected = []
+    if declared and (pdf_norms or inst_norms):
+        for fam in sorted(declared):
+            nf = _norm(fam)
+            if not nf:
+                continue
+            in_pdf = any(nf in p or p in nf for p in pdf_norms) if pdf_norms else False
+            in_inst = any(nf == i or nf in i for i in inst_norms) if inst_norms else False
+            if (pdf_norms and not in_pdf) or (not pdf_norms and inst_norms and not in_inst):
+                suspected.append(fam)
+
+    advisories = []
+    if suspected:
+        advisories.append(
+            f"font_substitution_check: declared PPTX font(s) {suspected[:6]} may substitute during PDF export "
+            f"(rendered PDF fonts: {sorted(pdf_fonts)[:6] or ['unavailable']}); verify line wrap/margins"
+        )
+    return {
+        "declared_fonts": sorted(declared),
+        "pdf_fonts": sorted(pdf_fonts),
+        "suspected_substitutions": suspected,
+        "warnings": advisories,
     }
 

@@ -83,18 +83,24 @@ def prepare(spec, root):
             )
         for task in item.get("patches", []):
             if "cell" in task:
-                task.setdefault("operation","replace_cell")
+                task.setdefault("operation", "replace_cell")
             if type(task.get("shape_id")) != int:
                 raise ValueError(f"p{k}: give an integer shape_id")
-            if task.get("operation", "replace_text") in (
-                "replace_text",
-                "replace_cell",
-                "replace_paragraphs",
-            ):
+            op_name = task.get("operation", "replace_text")
+            if op_name in ("replace_text", "replace_cell", "replace_paragraphs", "update_chart_title"):
                 if not isinstance(task.get("new"), str):
                     raise ValueError(f"p{k}: new must be text")
-            elif task["operation"] != "replace_image":
-                raise ValueError(f"p{k}: unknown operation {task['operation']}")
+            elif op_name in ("update_chart_point", "edit_chart_point"):
+                has_cat = bool(task.get("category") is not None and str(task.get("category")).strip()) or bool(
+                    task.get("x") is not None and str(task.get("x")).strip()
+                )
+                if not task.get("series") or (not has_cat and task.get("point_index") is None) or "new" not in task:
+                    raise ValueError(f"p{k}: update_chart_point requires series, category/x (or point_index), and new value")
+            elif op_name in ("nudge_chart_label", "reposition_label"):
+                if not task.get("series") or not task.get("category"):
+                    raise ValueError(f"p{k}: nudge_chart_label requires series and category")
+            elif op_name != "replace_image":
+                raise ValueError(f"p{k}: unknown operation {op_name}")
     if not spec.get("slide_count_target"):
         spec["slide_count_target"] = n
     elif spec["slide_count_target"] != n:
@@ -155,13 +161,73 @@ def get_notes(sl):
     )
 
 
-def rewrite_paragraphs(obj, old, content):
-    """Reduce a dense paragraph list in place, keeping the formatting of retained levels."""
+def _copy_para_style(src_para, dst_para):
+    """Clone basic paragraph level and run typography from an existing template paragraph."""
+    dst_para.level = src_para.level
+    if src_para.alignment is not None:
+        dst_para.alignment = src_para.alignment
+    src_run = src_para.runs[0] if src_para.runs else None
+    dst_run = dst_para.runs[0] if dst_para.runs else dst_para.add_run()
+    if src_run is not None:
+        if src_run.font.name:
+            dst_run.font.name = src_run.font.name
+        if src_run.font.size is not None:
+            dst_run.font.size = src_run.font.size
+        if src_run.font.bold is not None:
+            dst_run.font.bold = src_run.font.bold
+        if src_run.font.italic is not None:
+            dst_run.font.italic = src_run.font.italic
+        try:
+            if src_run.font.color is not None and src_run.font.color.type is not None and src_run.font.color.rgb is not None:
+                dst_run.font.color.rgb = src_run.font.color.rgb
+        except Exception:
+            pass
+
+
+def _pick_title_shape(sl):
+    if sl.shapes.title is not None:
+        return sl.shapes.title
+    cands = [s for s in nd.leaves(sl.shapes) if getattr(s, "has_text_frame", False) and not getattr(s, "has_table", False)]
+    if not cands:
+        return None
+    cands.sort(key=lambda s: (int(getattr(s, "top", 0) or 0), -int(getattr(s, "width", 0) or 0)))
+    return cands[0]
+
+
+def _pick_body_shape(sl, title_shape):
+    title_id = title_shape.shape_id if title_shape is not None else None
+    ph_cands = []
+    tb_cands = []
+    for s in nd.leaves(sl.shapes):
+        if s.shape_id == title_id or not getattr(s, "has_text_frame", False) or getattr(s, "has_table", False):
+            continue
+        area = int(getattr(s, "width", 0) or 0) * int(getattr(s, "height", 0) or 0)
+        if getattr(s, "is_placeholder", False):
+            try:
+                pidx = s.placeholder_format.idx
+                ptype = int(s.placeholder_format.type)
+            except Exception:
+                pidx, ptype = 99, 0
+            if pidx not in (10, 11, 12) and ptype not in (13, 14, 15, 16):
+                ph_cands.append((pidx, -area, s))
+        else:
+            tb_cands.append((-area, int(getattr(s, "top", 0) or 0), s))
+    if ph_cands:
+        ph_cands.sort(key=lambda x: (x[0], x[1]))
+        return ph_cands[0][2]
+    if tb_cands:
+        tb_cands.sort(key=lambda x: (x[0], x[1]))
+        return tb_cands[0][2]
+    return None
+
+
+def rewrite_paragraphs(obj, old, content, allow_expand=False):
+    """Rewrite a paragraph list in place (trimming or optionally expanding while preserving style)."""
     if not obj.has_text_frame or obj.text != old:
         raise ValueError("Provide the complete current text for this shape")
     chunks = content.split("\n")
     paras = list(obj.text_frame.paragraphs)
-    if len(chunks) > len(paras) or any(not c.strip() for c in chunks):
+    if (not allow_expand and len(chunks) > len(paras)) or any(not c.strip() for c in chunks):
         raise ValueError("Use one non-empty line per retained paragraph")
     for p, line in zip(paras, chunks):
         if p.text == line:
@@ -170,17 +236,86 @@ def rewrite_paragraphs(obj, old, content):
             p.text = line
         else:
             nd.edit_paragraph(p, p.text, line)
+    if len(chunks) > len(paras):
+        tmpl = paras[-1] if paras else obj.text_frame.paragraphs[0]
+        for line in chunks[len(paras):]:
+            np = obj.text_frame.add_paragraph()
+            np.text = line
+            _copy_para_style(tmpl, np)
     for para in paras[len(chunks) :]:
         para._p.getparent().remove(para._p)
     if obj.text != content:
         raise ValueError("Review the target paragraph breaks")
 
 
+def _detect_cross_object_stale_numbers(sl, changes, targets, notes_text):
+    """Advisory, non-blocking detector: warn when a superseded numeric literal still appears in untouched sibling objects."""
+    num_re = re.compile(r"(?<![A-Za-z0-9._-])[-+]?\d+(?:\.\d+)?%?(?![A-Za-z0-9._-])")
+    pairs = []
+    for ch in changes:
+        op = ch.get("operation", "")
+        if op == "update_chart_point":
+            bv, av = str(ch.get("before_value") or "").strip(), str(ch.get("after_value") or "").strip()
+            if bv and av and bv != av and len(bv) >= 2:
+                pairs.append((bv, av, ch.get("shape_id"), op))
+        elif op in ("replace_text", "replace_cell"):
+            btxt, atxt = str(ch.get("before") or ""), str(ch.get("after") or "")
+            bnums = num_re.findall(btxt)
+            anums = num_re.findall(atxt)
+            removed = [x for x in bnums if x not in anums and len(x) >= 2]
+            added = [x for x in anums if x not in bnums]
+            if len(removed) == 1 and len(added) == 1:
+                pairs.append((removed[0], added[0], ch.get("shape_id"), op))
+    if not pairs:
+        return []
+
+    sib_texts = []
+    for sh in nd.leaves(sl.shapes):
+        if sh.shape_id in targets:
+            continue
+        parts = []
+        if sh.has_text_frame and sh.text:
+            parts.append(sh.text)
+        if sh.has_table:
+            for row in sh.table.rows:
+                for cell in row.cells:
+                    if cell.text:
+                        parts.append(cell.text)
+        if sh.has_chart:
+            try:
+                cd = nd.read_chart(sh)
+                for s in cd.get("series") or []:
+                    parts.extend(str(v) for v in (s.get("values") or []))
+            except Exception:
+                pass
+        joined = "\n".join(parts)
+        if joined.strip():
+            sib_texts.append((f"shape {sh.shape_id} ({sh.name})", joined))
+    if notes_text and notes_text.strip():
+        sib_texts.append(("speaker_notes", notes_text))
+
+    warns = []
+    seen = set()
+    for old_v, new_v, src_id, op in pairs:
+        pat = re.compile(r"(?<![A-Za-z0-9._-])" + re.escape(old_v) + r"(?![A-Za-z0-9._-])")
+        pat_new = re.compile(r"(?<![A-Za-z0-9._-])" + re.escape(new_v) + r"(?![A-Za-z0-9._-])")
+        for loc, txt in sib_texts:
+            if pat.search(txt) and not pat_new.search(txt):
+                key = (old_v, new_v, loc)
+                if key not in seen:
+                    seen.add(key)
+                    warns.append(
+                        f"cross_object_sync_check: {op} on shape {src_id} updated '{old_v}'->'{new_v}', "
+                        f"but '{old_v}' still appears in {loc}; verify whether synchronized update is needed"
+                    )
+    return warns
+
+
 def update(sl, item, root):
     before = frame(sl)
     prior = get_notes(sl)
     original_hash = nd.snapshot(sl)
-    title = sl.shapes.title
+    title = _pick_title_shape(sl)
     old_title = title.text if title is not None else ""
     targets = set()
     changes = []
@@ -195,7 +330,7 @@ def update(sl, item, root):
 
     if item.get("title"):
         if title is None:
-            raise ValueError("No native title. Use shape_id for free text")
+            raise ValueError("No title text shape found on slide. Use shape_id in patches")
         if item["title"] != old_title:
             if not old_title:
                 title.text = item["title"]
@@ -203,19 +338,33 @@ def update(sl, item, root):
                 nd.edit_runs(title, old_title, item["title"])
             record(title, "title", old_title, title.text)
     if item.get("bullets"):
-        if "body_idx" not in item:
-            raise ValueError("Full body edits require explicit body_idx. Prefer patches")
-        obj = nd.slot(sl, item["body_idx"])
+        if "body_shape_id" in item:
+            obj = nd.shape_by_id(sl, item["body_shape_id"])
+        elif "body_idx" in item:
+            obj = nd.slot(sl, item["body_idx"])
+        else:
+            obj = _pick_body_shape(sl, title)
+            if obj is None:
+                raise ValueError("No body text shape found on slide. Specify body_idx or patches")
         if not obj.has_text_frame:
             raise ValueError("Body is not text")
-        paras = obj.text_frame.paragraphs
-        if len(paras) != len(item["bullets"]):
-            raise ValueError("Keep the paragraph count for localized edits")
+        clean_bullets = [str(b).strip() for b in item["bullets"] if str(b).strip()]
+        if not clean_bullets:
+            raise ValueError("bullets[] must contain at least one non-empty line")
         old = obj.text
-        for para, new in zip(paras, item["bullets"]):
-            if para.text != new:
-                nd.edit_paragraph(para, para.text, new)
-        record(obj, "body", old, obj.text)
+        new_joined = "\n".join(clean_bullets)
+        if old != new_joined:
+            paras = list(obj.text_frame.paragraphs)
+            if len(paras) == len(clean_bullets):
+                for para, new in zip(paras, clean_bullets):
+                    if para.text != new:
+                        if not para.text:
+                            para.text = new
+                        else:
+                            nd.edit_paragraph(para, para.text, new)
+            else:
+                rewrite_paragraphs(obj, old, new_joined, allow_expand=True)
+            record(obj, "body", old, obj.text)
     for task in item.get("patches", []):
         sh = nd.shape_by_id(sl, task["shape_id"])
         op = task.get("operation", "replace_text")
@@ -231,6 +380,48 @@ def update(sl, item, root):
         elif op == "replace_paragraphs":
             rewrite_paragraphs(sh, task["old"], task["new"])
             record(sh, op, task["old"], sh.text)
+        elif op in ("update_chart_point", "edit_chart_point"):
+            res = nd.patch_chart_point(sh, task)
+            record(sh, "update_chart_point", res["before_value"], res["after_value"])
+            changes[-1].update(
+                series=res["series"],
+                category=res["category"],
+                coord=res.get("coord", "y"),
+                point_index=res["point_index"],
+                sheet=res["sheet"],
+                cell=res["cell"],
+                before_value=res["before_value"],
+                after_value=res["after_value"],
+                before_chart=res["before_chart"],
+                after_chart=res["after_chart"],
+                format_code=res["format_code"],
+                workbook_style=res["workbook_style"],
+                workbook_sha256=res["workbook_sha256"],
+                axis_warnings=res["axis_warnings"],
+            )
+        elif op == "update_chart_title":
+            res = nd.patch_chart_title(sh, task)
+            record(sh, "update_chart_title", res["before"], res["after"])
+            changes[-1].update(
+                target=res["target"],
+                workbook_sha256=res["workbook_sha256"],
+                workbook_unchanged=res["workbook_unchanged"],
+            )
+        elif op in ("nudge_chart_label", "reposition_label"):
+            before_xml = fingerprint(sh).get("chart_xml", "")
+            res = nd.nudge_chart_label(sh, task)
+            after_xml = fingerprint(sh).get("chart_xml", "")
+            record(sh, "nudge_chart_label", before_xml, after_xml)
+            changes[-1].update(
+                series=res["series"],
+                category=res["category"],
+                point_index=res["point_index"],
+                position=res["position"],
+                dx=res["dx"],
+                dy=res["dy"],
+                workbook_sha256=res["workbook_sha256"],
+                workbook_unchanged=res["workbook_unchanged"],
+            )
         else:
             obj = sh
             if op == "replace_cell":
@@ -250,12 +441,35 @@ def update(sl, item, root):
             if task.get("source"):
                 changes[-1]["record_source"] = task["source"]
     if item.get("chart"):
-        sh = nd.shape_by_id(sl, item["chart"]["shape_id"])
+        ch_cfg = item["chart"]
+        sh = nd.shape_by_id(sl, ch_cfg["shape_id"])
         if not sh.has_chart or len(sh.chart.plots) != 1:
             raise ValueError("Select one simple category chart")
-        patch = nd.patch(sl, {"chart": item["chart"]}, root)[0]
-        record(sh, "replace_chart_data", patch["before_chart"], patch["after_chart"])
-        changes[-1]["source"] = patch["source"]
+        if not ch_cfg.get("source_rel") and isinstance(ch_cfg.get("series"), str) and "new" in ch_cfg:
+            res = nd.patch_chart_point(sh, ch_cfg)
+            record(sh, "update_chart_point", res["before_value"], res["after_value"])
+            changes[-1].update(
+                series=res["series"],
+                category=res["category"],
+                coord=res.get("coord", "y"),
+                point_index=res["point_index"],
+                sheet=res["sheet"],
+                cell=res["cell"],
+                before_value=res["before_value"],
+                after_value=res["after_value"],
+                before_chart=res["before_chart"],
+                after_chart=res["after_chart"],
+                format_code=res["format_code"],
+                workbook_style=res["workbook_style"],
+                workbook_sha256=res["workbook_sha256"],
+                axis_warnings=res["axis_warnings"],
+            )
+        else:
+            patch = nd.patch(sl, {"chart": ch_cfg}, root)[0]
+            record(sh, "replace_chart_data", patch["before_chart"], patch["after_chart"])
+            changes[-1]["source"] = patch["source"]
+            if patch.get("axis_warnings"):
+                changes[-1]["axis_warnings"] = patch["axis_warnings"]
     if item.get("speaker_notes"):
         new = format_speaker_notes(item["speaker_notes"])
         if prior != new:
@@ -266,6 +480,8 @@ def update(sl, item, root):
     after = frame(sl)
     if set(before) != set(after) or any(before[i] != after[i] for i in before.keys() - targets):
         raise ValueError("Collateral object change")
+    axis_warns = [w for c in changes for w in (c.get("axis_warnings") or [])]
+    cross_warns = _detect_cross_object_stale_numbers(sl, changes, targets, get_notes(sl))
     return dict(
         slide_number=item["slide_number"],
         action="localized_update",
@@ -277,6 +493,8 @@ def update(sl, item, root):
         operations=changes,
         untouched_shape_ids=sorted(before.keys() - targets),
         notes_preserved=get_notes(sl) == prior,
+        **({"axis_warnings": axis_warns} if axis_warns else {}),
+        **({"cross_object_warnings": cross_warns} if cross_warns else {}),
     )
 
 
@@ -323,6 +541,21 @@ def review(doc, spec, root, records):
                 nd.verify_workbook(sh, change["source"])
                 change["workbook_verified"] = True
                 change["reopened_match"] = nd.read_chart(sh) == change["after"]
+            elif change["operation"] == "update_chart_point":
+                sh = nd.shape_by_id(sl, change["shape_id"])
+                ok = nd.verify_chart_point_readback(sh, change)
+                change["workbook_verified"] = ok
+                change["reopened_match"] = ok and (nd.read_chart(sh) == change["after_chart"])
+            elif change["operation"] == "update_chart_title":
+                sh = nd.shape_by_id(sl, change["shape_id"])
+                ok = nd.verify_chart_title_readback(sh, change)
+                change["workbook_unchanged"] = ok
+                change["reopened_match"] = ok
+            elif change["operation"] == "nudge_chart_label":
+                sh = nd.shape_by_id(sl, change["shape_id"])
+                ok = nd.verify_label_nudge_readback(sh, change)
+                change["workbook_unchanged"] = ok
+                change["reopened_match"] = ok
             elif change["operation"] == "replace_image":
                 sh = nd.shape_by_id(sl, change["shape_id"])
                 image_record = fingerprint(sh)
@@ -332,25 +565,32 @@ def review(doc, spec, root, records):
                 ) and image_record.get("image_sha256") == hashlib.sha256(source(root,change["image_rel"]).read_bytes()).hexdigest()
             elif change["operation"] == "notes":
                 change["reopened_match"] = get_notes(sl) == change["after"]
-            elif change["operation"] in ("title","body"):
-                change["reopened_match"] = nd.shape_by_id(sl,change["shape_id"]).text == change["after"]
-        # A later edit to the same text or table cell supersedes the intermediate
-        # value. Check the last value on disk and every transition leading to it.
+        # A later edit to the same text shape or table cell supersedes the intermediate
+        # value. Check the final value on disk and every sequential transition leading to it.
         expected = {}
         for op in reversed(rec["operations"]):
-            if op["operation"] not in ("replace_cell", "replace_text", "replace_paragraphs"):
+            if op["operation"] not in ("replace_cell", "replace_text", "replace_paragraphs", "title", "body"):
                 continue
-            key = (op["shape_id"], tuple(op.get("cell", ())))
+            cell_key = tuple(op["cell"]) if isinstance(op.get("cell"), list) else ()
+            key = (op["shape_id"], cell_key)
             if key not in expected:
                 shape = nd.shape_by_id(sl, op["shape_id"])
-                obj = shape.table.cell(*op["cell"]) if "cell" in op else shape
+                obj = shape.table.cell(*cell_key) if cell_key else shape
                 expected[key] = (obj.text, True)
             value, verified = expected[key]
             op["reopened_match"] = verified and value == op["after"]
             expected[key] = (op["before"], op["reopened_match"])
         rec["patches"] = [
             dict(op) for op in rec["operations"]
-            if op["operation"] in ("replace_cell", "replace_text", "replace_paragraphs",
-                                   "replace_chart_data", "replace_image")
+            if op["operation"] in (
+                "replace_cell",
+                "replace_text",
+                "replace_paragraphs",
+                "replace_chart_data",
+                "replace_image",
+                "update_chart_point",
+                "update_chart_title",
+                "nudge_chart_label",
+            )
         ]
         rec["reopened_verified"] = all(a.get("reopened_match") is True for a in rec["operations"])
